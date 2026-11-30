@@ -1,8 +1,8 @@
 """Fit a score-level fusion config on the validation split.
 
 The fusion config combines the deep cosine similarity of the ConvNeXt-Tiny Siamese
-embedding with the nine handcrafted geometric/structural similarity features from
-:mod:`scoring.handcrafted_features`. Two rules are fitted and compared:
+embedding with the eight handcrafted geometric/structural similarity features from
+:mod:`scoring.handcrafted_features`. Three rules are fitted and compared:
 
 ``weighted``
     ``Final = w1 * S_deep + w2 * mean(H_hand)``, with ``w1`` grid-searched on the
@@ -10,6 +10,9 @@ embedding with the nine handcrafted geometric/structural similarity features fro
 ``logistic``
     A logistic-regression classifier over ``[S_deep, *H_hand]``, stored as plain JSON
     coefficients so the config stays portable.
+``min``
+    ``Final = min(S_deep, mean(H_hand))``. A veto with no free parameters, so a strong deep
+    match cannot carry weak hand evidence over the threshold.
 
 The fit runs on the **validation** split only; the test split is never touched here.
 ``--cv-folds`` (default 5) additionally measures the fused score out-of-fold with
@@ -41,6 +44,7 @@ from scoring.fusion import (
     build_pair_matrix,
     enroll_and_build_queries,
     fit_logistic_fusion,
+    fit_min_fusion,
     fit_weighted_fusion,
     save_fusion_config,
 )
@@ -62,6 +66,8 @@ def _fit_config(
         return fit_weighted_fusion(deep, hand, labels)
     if fusion_type == "logistic":
         return fit_logistic_fusion(deep, hand, labels)
+    if fusion_type == "min":
+        return fit_min_fusion(deep, hand, labels)
     raise ValueError(f"unsupported fusion type: {fusion_type}")
 
 
@@ -183,9 +189,13 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
         "--fusion-type",
-        choices=("weighted", "logistic", "both"),
+        choices=("weighted", "logistic", "min", "both", "all"),
         default="both",
-        help="Which fusion rule(s) to fit; 'both' keeps the lower out-of-fold EER.",
+        help=(
+            "Which fusion rule(s) to fit. 'both' = weighted + logistic; 'all' = weighted, "
+            "logistic and the min (veto) rule. The rule with the best out-of-fold score is "
+            "kept."
+        ),
     )
     parser.add_argument(
         "--cv-folds",
@@ -305,7 +315,12 @@ def main() -> None:
         matrix = matrix.with_hand(normalizer.transform(matrix.hand, matrix.datasets))
         print(f"Standardised handcrafted features per dataset: {sorted(normalizer.mean)}")
 
-    types = ["weighted", "logistic"] if args.fusion_type == "both" else [args.fusion_type]
+    if args.fusion_type == "all":
+        types = ["weighted", "logistic", "min"]
+    elif args.fusion_type == "both":
+        types = ["weighted", "logistic"]
+    else:
+        types = [args.fusion_type]
     results: dict[str, tuple[FusionConfig, dict[str, object], float | None]] = {}
     for fusion_type in types:
         # The weighted rule is optimised in the unit the evaluator thresholds. The
@@ -314,10 +329,11 @@ def main() -> None:
         if args.fit_unit == "query" and fusion_type == "weighted":
             fit_matrix = _to_query_level(matrix)
         else:
-            if args.fit_unit == "query" and fusion_type == "logistic":
+            if args.fit_unit == "query" and fusion_type in ("logistic", "min"):
                 print(
-                    "note: --fit-unit query does not apply to the logistic rule; its "
-                    "coefficients are applied per reference pair by FusionScorer"
+                    f"note: --fit-unit query does not apply to the {fusion_type} rule; its "
+                    "score is computed per reference pair by FusionScorer and then "
+                    "averaged, so the threshold is calibrated in that space"
                 )
             fit_matrix = matrix
 

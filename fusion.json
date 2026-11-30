@@ -2,124 +2,123 @@
   "version": 1,
   "type": "weighted",
   "features": [
-    "sim_ink_aspect_similarity",
-    "sim_stroke_width_similarity",
-    "x_endpoints_ratio",
-    "x_junctions_ratio",
-    "x_slant_diff",
-    "sim_density_similarity",
+    "sim_zone_8x8",
+    "sim_zone_4x4",
+    "sim_zone_3x3",
+    "sim_orient_hist",
+    "sim_slant_std",
     "h_proj",
     "v_proj",
-    "sim_hu_similarity"
+    "x_slant_diff"
   ],
   "weights": {
-    "deep": 0.7000000000000001,
-    "hand": 0.29999999999999993
+    "deep": 0.6000000000000001,
+    "hand": 0.3999999999999999
   },
   "coef": [],
   "mean": [],
   "scale": [],
   "intercept": 0.0,
   "dropped_features": [],
-  "threshold": 0.868862256410101,
+  "threshold": 0.8471067559764907,
   "metadata": {
-    "fit_eer": 0.14114092799199898,
+    "fit_eer": 0.03543793600564531,
     "grid": [
       {
         "deep_weight": 0.0,
-        "eer": 0.292422
+        "eer": 0.122784
       },
       {
         "deep_weight": 0.05,
-        "eer": 0.25008
+        "eer": 0.100503
       },
       {
         "deep_weight": 0.1,
-        "eer": 0.221304
+        "eer": 0.082763
       },
       {
         "deep_weight": 0.15,
-        "eer": 0.198146
+        "eer": 0.069019
       },
       {
         "deep_weight": 0.2,
-        "eer": 0.182707
+        "eer": 0.059643
       },
       {
         "deep_weight": 0.25,
-        "eer": 0.17179
+        "eer": 0.051213
       },
       {
         "deep_weight": 0.3,
-        "eer": 0.164847
+        "eer": 0.04596
       },
       {
         "deep_weight": 0.35,
-        "eer": 0.157904
+        "eer": 0.040727
       },
       {
         "deep_weight": 0.4,
-        "eer": 0.149957
+        "eer": 0.037428
       },
       {
         "deep_weight": 0.45,
-        "eer": 0.147536
+        "eer": 0.035448
       },
       {
         "deep_weight": 0.5,
-        "eer": 0.143014
+        "eer": 0.036113
       },
       {
         "deep_weight": 0.55,
-        "eer": 0.14379
+        "eer": 0.03664
       },
       {
         "deep_weight": 0.6,
-        "eer": 0.141689
+        "eer": 0.035438
       },
       {
         "deep_weight": 0.65,
-        "eer": 0.141689
+        "eer": 0.035453
       },
       {
         "deep_weight": 0.7,
-        "eer": 0.141141
+        "eer": 0.036113
       },
       {
         "deep_weight": 0.75,
-        "eer": 0.141141
+        "eer": 0.037356
       },
       {
         "deep_weight": 0.8,
-        "eer": 0.14379
+        "eer": 0.036916
       },
       {
         "deep_weight": 0.85,
-        "eer": 0.146211
+        "eer": 0.037479
       },
       {
         "deep_weight": 0.9,
-        "eer": 0.148312
+        "eer": 0.039275
       },
       {
         "deep_weight": 0.95,
-        "eer": 0.149409
+        "eer": 0.03954
       },
       {
         "deep_weight": 1.0,
-        "eer": 0.151282
+        "eer": 0.040712
       }
     ],
     "already_preprocessed": true,
-    "references": 2,
+    "references": 1,
     "fusion_type": "weighted",
     "cv_folds": 5,
     "fit_unit": "query",
-    "signers": 74,
-    "fit_pairs": 7510,
-    "checkpoint": "/kaggle/working/repo/checkpoints/stage3/best_model.pt",
-    "manifest": "/kaggle/input/datasets/yogeshbaral/dataset-bh-cedar-thai-persian/preprocessed_newdataset/manifest.csv",
+    "signers": 64,
+    "fit_pairs": 99548,
+    "checkpoint": "/Users/aacs/Desktop/Sign Verification Main/Signature-Verification/ultimate_best_model.pt",
+    "manifest": "/Users/aacs/Desktop/Sign Verification Main/Signature-Verification/data/grayscale_processed/manifest.csv",
     "target_far": 0.03,
-    "out_of_fold_far": 0.02959927140255009
+    "out_of_fold_far": 0.029865125240847785
   }
 }

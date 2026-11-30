@@ -13,7 +13,13 @@ Two fusion modes are provided:
     split and stored as plain JSON coefficients. It learns the fusion coefficients
     instead of assuming a fixed weight and outputs a probability in ``[0, 1]``.
 
-Only the nine handcrafted features from :mod:`scoring.handcrafted_features` are used, so
+``min``
+    ``Final = min(S_deep, mean(H_hand))``. A veto: the decision is the weaker of the two
+    modalities, so a strong deep match cannot compensate for hand evidence that disagrees.
+    This is the rule that can reject a same-length random impostor whose deep score is high
+    but whose geometry is not the enrolled writer's, which a weighted average lets through.
+
+Only the eight handcrafted features from :mod:`scoring.handcrafted_features` are used, so
 the fused vector stays low-dimensional. :func:`_drop_collinear` removes near-duplicate
 features before the logistic fit, which keeps the coefficients identifiable.
 
@@ -43,7 +49,7 @@ from scoring.metrics import eer_threshold
 
 CONFIG_VERSION = 1
 QueryKind = Literal["genuine", "skilled", "random"]
-FusionType = Literal["weighted", "logistic"]
+FusionType = Literal["weighted", "logistic", "min"]
 
 
 def _optional_float(value: object) -> float | None:
@@ -80,7 +86,7 @@ class FusionConfig:
     metadata: dict[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if self.type not in {"weighted", "logistic"}:
+        if self.type not in {"weighted", "logistic", "min"}:
             raise ValueError(f"unsupported fusion type: {self.type}")
         if not self.features:
             raise ValueError("fusion config must list at least one handcrafted feature")
@@ -150,7 +156,7 @@ HAND_NORMALIZATION_KEY = "hand_normalization"
 class HandNormalizer:
     """Per-dataset z-score of the handcrafted feature vector.
 
-    The nine handcrafted features are *absolute*: ink density, bounding-box aspect
+    The eight handcrafted features are *absolute*: ink density, bounding-box aspect
     ratio, ``1 - 0.5 * L1`` between projection profiles and the Hu-moment agreement.
     Their typical value therefore depends on the script, so a Thai signature and a
     Bengali signature do not share the same feature scale. One global fusion weight and
@@ -303,25 +309,29 @@ class FusionScorer:
     def __init__(self, config: FusionConfig) -> None:
         self.config = config
         self.features = tuple(config.features)
-        if config.type == "weighted":
-            total = config.deep_weight + config.hand_weight
-            self._deep_weight = config.deep_weight / total
-            self._hand_weight = config.hand_weight / total
-        else:
+        if config.type == "logistic":
             self._coef = np.asarray(config.coef, dtype=np.float64)
             self._mean = np.asarray(config.mean, dtype=np.float64)
             self._scale = np.asarray(config.scale, dtype=np.float64)
             # Guard against a zero scale written by hand, which would divide by zero.
             self._scale = np.where(np.abs(self._scale) < 1e-12, 1.0, self._scale)
+        else:
+            # ``weighted`` and ``min`` both carry normalised weights. ``min`` ignores them,
+            # but defining them keeps the two linear modes interchangeable.
+            total = config.deep_weight + config.hand_weight
+            self._deep_weight = config.deep_weight / total
+            self._hand_weight = config.hand_weight / total
 
     def score(self, deep_similarity: float, hand: Mapping[str, float]) -> float:
         """Return the fused score for one ``(reference, query)`` pair."""
+        deep = float(deep_similarity)
+        if self.config.type == "min":
+            # The veto: the weaker modality decides, so a high deep score cannot carry a
+            # weak hand score over the threshold.
+            return min(deep, float(self.hand_mean(hand)))
         if self.config.type == "weighted":
-            return float(
-                self._deep_weight * float(deep_similarity)
-                + self._hand_weight * float(self.hand_mean(hand))
-            )
-        return float(self._logistic(float(deep_similarity), hand))
+            return float(self._deep_weight * deep + self._hand_weight * float(self.hand_mean(hand)))
+        return float(self._logistic(deep, hand))
 
     def hand_mean(self, hand: Mapping[str, float]) -> float:
         """Return ``mean(hand_similarity_vector)`` over the configured features."""
@@ -383,9 +393,11 @@ class FusionScorer:
         if len(deep_array) != matrix.shape[0]:
             raise ValueError("deep scores and hand matrix rows must have equal length")
 
-        if self.config.type == "weighted":
-            similarity = _hand_similarity_matrix(matrix, self.features)
-            return self._deep_weight * deep_array + self._hand_weight * similarity.mean(axis=1)
+        if self.config.type in ("weighted", "min"):
+            hand_mean = _hand_similarity_matrix(matrix, self.features).mean(axis=1)
+            if self.config.type == "min":
+                return np.minimum(deep_array, hand_mean)
+            return self._deep_weight * deep_array + self._hand_weight * hand_mean
 
         x = np.column_stack([deep_array, matrix])
         standardized = (x - self._mean) / self._scale
@@ -402,7 +414,7 @@ class FusionScorer:
 
         :meth:`score_matrix` wants exactly the configured columns in the configured
         order, which is convenient when a matrix is built per config. The fitting paths
-        build one matrix for all nine :data:`FEATURE_NAMES` columns and then score it
+        build one matrix for all eight :data:`FEATURE_NAMES` columns and then score it
         with configs that may have dropped some, so this wrapper selects the configured
         columns by name first. It is a pure column gather, so the scores are identical
         to calling :meth:`score_matrix` on a pre-selected matrix.
@@ -582,6 +594,36 @@ def fit_logistic_fusion(
         },
     )
     return config, {"dropped_features": dropped, "coef": coef.tolist(), "intercept": intercept}
+
+
+def fit_min_fusion(
+    deep: np.ndarray,
+    hand_matrix: np.ndarray,
+    labels: np.ndarray,
+    *,
+    names: Sequence[str] = FEATURE_NAMES,
+) -> tuple[FusionConfig, dict[str, object]]:
+    """Return a ``min`` (veto) fusion config.
+
+    ``Final = min(S_deep, mean(H_hand))``. There are no free parameters to fit: the rule is
+    fixed and only the decision threshold is calibrated, by the caller, through the same
+    out-of-fold protocol as the other rules. The function exists so all three rules are
+    fitted through one interface and land in the same comparison.
+
+    The rule is deliberately conservative: it can only lower a score, never raise it, so a
+    strong deep match cannot compensate for hand evidence that disagrees. That is what lets
+    it reject a same-length impostor the deep score accepts, at the cost of rejecting
+    genuine pairs whose hand features are noisy.
+    """
+    deep_array = np.asarray(deep, dtype=np.float64)
+    hand_array = np.asarray(hand_matrix, dtype=np.float64)
+    label_array = np.asarray(labels)
+    if not (len(deep_array) == len(hand_array) == len(label_array)):
+        raise ValueError("deep, hand, and label arrays must have equal length")
+    if len(np.unique(label_array)) < 2:
+        raise ValueError("the fitting split needs both genuine and negative pairs")
+    config = FusionConfig(type="min", features=tuple(names))
+    return config, {"rule": "min"}
 
 
 @dataclass(frozen=True)

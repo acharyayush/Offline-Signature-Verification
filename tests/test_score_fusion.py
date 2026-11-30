@@ -27,14 +27,21 @@ from scoring.fusion import (
     build_pair_matrix,
     enroll_and_build_queries,
     fit_logistic_fusion,
+    fit_min_fusion,
     fit_weighted_fusion,
     load_fusion_config,
     save_fusion_config,
     score_queries,
 )
 from scoring.handcrafted_features import (
+    DISTANCE_FEATURES,
     FEATURE_NAMES,
+    ORIENT_BINS,
     PROFILE_BINS,
+    SIMILARITY_FEATURES,
+    ZONE_GRID_COARSE,
+    ZONE_GRID_FINE,
+    ZONE_GRID_MEDIUM,
     SignatureDescriptors,
     hand_similarity_vector,
     pair_features,
@@ -51,14 +58,24 @@ def _descriptor(index: int) -> SignatureDescriptors:
     profile = np.full(PROFILE_BINS, 1.0 / PROFILE_BINS, dtype=np.float64)
     profile[index % 7] += 0.01
     profile /= profile.sum()
+
+    def _histogram(size: int) -> np.ndarray:
+        values = np.full(size, 1.0 / size, dtype=np.float64)
+        values[index % size] += 0.01
+        return (values / values.sum()).astype(np.float32)
+
     return SignatureDescriptors(
         bbox=(0, 0, 512, 256),
         aspect=4.0 + 0.05 * index,
-        stroke_width=3.0 + 0.02 * index,
         density=0.2 + 0.001 * index,
         endpoint_density=0.05 + 0.0005 * index,
         junction_density=0.02 + 0.0003 * index,
         slant=0.1 + 0.01 * index,
+        slant_std=0.2 + 0.002 * index,
+        orient_hist=_histogram(ORIENT_BINS),
+        zone_coarse=_histogram(ZONE_GRID_COARSE ** 2),
+        zone_medium=_histogram(ZONE_GRID_MEDIUM ** 2),
+        zone_fine=_histogram(ZONE_GRID_FINE ** 2),
         ink_area=1000 + index,
         skeleton_length=500 + index,
         h_profile=profile,
@@ -185,7 +202,7 @@ class FusionConfigTests(unittest.TestCase):
 
     def test_rejects_logistic_config_with_mismatched_coefficients(self) -> None:
         count = len(FEATURE_NAMES) + 1
-        with self.assertRaisesRegex(ValueError, "needs 10 coef values"):
+        with self.assertRaisesRegex(ValueError, rf"needs {count} coef values"):
             FusionConfig(
                 type="logistic",
                 coef=(0.1,),
@@ -195,7 +212,7 @@ class FusionConfigTests(unittest.TestCase):
 
     def test_rejects_logistic_config_with_mismatched_scale(self) -> None:
         count = len(FEATURE_NAMES) + 1
-        with self.assertRaisesRegex(ValueError, "needs 10 scale values"):
+        with self.assertRaisesRegex(ValueError, rf"needs {count} scale values"):
             FusionConfig(
                 type="logistic",
                 coef=tuple([0.0] * count),
@@ -220,15 +237,17 @@ class WeightedScorerTests(unittest.TestCase):
     def test_hand_mean_inverts_the_slant_distance(self) -> None:
         scorer = FusionScorer(self._config())
         hand = {name: 0.4 for name in FEATURE_NAMES}
-        expected = (0.4 * 8 + (1.0 - 0.4)) / 9.0
+        expected = (0.4 * len(SIMILARITY_FEATURES) + (1.0 - 0.4)) / len(FEATURE_NAMES)
         self.assertAlmostEqual(scorer.hand_mean(hand), expected, places=12)
 
     def test_missing_features_fall_back_to_neutral(self) -> None:
         # Hand-only config: similarity features default to "most similar" (1.0) and the
-        # distance feature to "most similar" (0.0 before inversion), so the mean is 8/9.
+        # distance feature to "most similar" (0.0 before inversion), so the mean is
+        # len(similarities) / len(features).
         scorer = FusionScorer(self._config(deep=0.0, hand=1.0))
-        self.assertAlmostEqual(scorer.hand_mean({}), 8.0 / 9.0, places=12)
-        self.assertAlmostEqual(scorer.score(0.0, {}), 8.0 / 9.0, places=12)
+        expected = len(SIMILARITY_FEATURES) / len(FEATURE_NAMES)
+        self.assertAlmostEqual(scorer.hand_mean({}), expected, places=12)
+        self.assertAlmostEqual(scorer.score(0.0, {}), expected, places=12)
 
     def test_missing_distance_feature_is_not_treated_as_most_dissimilar(self) -> None:
         # Regression guard: falling back to 1.0 *before* the flip would make an absent
@@ -372,7 +391,7 @@ class ScoreRowsTests(unittest.TestCase):
 
     def test_works_when_the_config_dropped_features(self) -> None:
         # A logistic config may list only the features the collinearity guard kept, while
-        # the fitting matrix still carries all nine columns.
+        # the fitting matrix still carries all eight columns.
         features = (FEATURE_NAMES[0], FEATURE_NAMES[5])
         count = len(features) + 1
         coef = [0.0] * count
@@ -693,6 +712,77 @@ class FitLogisticFusionTests(unittest.TestCase):
                 np.array([1, 0, 1]),
             )
 
+
+class MinFusionTests(unittest.TestCase):
+    """The min (veto) rule: the weaker modality decides the fused score.
+
+    The rule exists to stop a high deep score from carrying weak hand evidence over the
+    threshold, which is the mechanism behind a same-length random false accept.
+    """
+
+    @staticmethod
+    def _hand(value: float) -> dict[str, float]:
+        """A feature dict whose similarity-space mean is exactly ``value``."""
+        return {
+            name: (1.0 - value if name in DISTANCE_FEATURES else value)
+            for name in FEATURE_NAMES
+        }
+
+    def test_fits_a_portable_config(self) -> None:
+        rng = np.random.default_rng(11)
+        hand = rng.random((20, len(FEATURE_NAMES)))
+        deep = np.linspace(0.0, 1.0, 20)
+        labels = np.array([1, 0] * 10)
+        config, metadata = fit_min_fusion(deep, hand, labels)
+        self.assertEqual(config.type, "min")
+        self.assertEqual(config.features, FEATURE_NAMES)
+        self.assertEqual(metadata["rule"], "min")
+        restored = FusionConfig.from_dict(config.to_dict())
+        self.assertEqual(restored.type, "min")
+        self.assertEqual(restored.features, FEATURE_NAMES)
+
+    def test_the_weaker_modality_decides(self) -> None:
+        scorer = FusionScorer(FusionConfig(type="min"))
+        # A strong deep score cannot raise the decision above a weak hand score...
+        self.assertAlmostEqual(scorer.score(0.99, self._hand(0.4)), 0.4, places=9)
+        # ...and a strong hand score cannot raise it above a weak deep score.
+        self.assertAlmostEqual(scorer.score(0.3, self._hand(0.9)), 0.3, places=9)
+
+    def test_vetoes_a_high_deep_score_with_weak_hand_evidence(self) -> None:
+        weighted = FusionScorer(
+            FusionConfig(type="weighted", deep_weight=0.7, hand_weight=0.3)
+        )
+        veto = FusionScorer(FusionConfig(type="min"))
+        hand = self._hand(0.62)
+        # The weighted average lets a near-perfect deep match over the deployed threshold;
+        # the veto keeps the pair below it.
+        self.assertGreater(weighted.score(0.98, hand), 0.868)
+        self.assertLess(veto.score(0.98, hand), 0.868)
+
+    def test_score_matrix_matches_score(self) -> None:
+        scorer = FusionScorer(FusionConfig(type="min"))
+        rng = np.random.default_rng(12)
+        hand = rng.random((5, len(FEATURE_NAMES)))
+        deep = rng.random(5)
+        expected = np.array(
+            [
+                scorer.score(value, dict(zip(FEATURE_NAMES, row)))
+                for value, row in zip(deep, hand)
+            ]
+        )
+        np.testing.assert_allclose(scorer.score_matrix(deep, hand), expected, atol=1e-12)
+
+    def test_rejects_a_single_class_split(self) -> None:
+        with self.assertRaisesRegex(ValueError, "both genuine and negative"):
+            fit_min_fusion(
+                np.zeros(3), np.zeros((3, len(FEATURE_NAMES))), np.ones(3, dtype=int)
+            )
+
+    def test_rejects_a_length_mismatch(self) -> None:
+        with self.assertRaisesRegex(ValueError, "equal length"):
+            fit_min_fusion(
+                np.zeros(2), np.zeros((3, len(FEATURE_NAMES))), np.array([1, 0, 1])
+            )
 
 
 class EnrollmentTests(unittest.TestCase):

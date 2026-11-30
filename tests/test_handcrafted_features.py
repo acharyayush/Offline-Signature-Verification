@@ -1,9 +1,10 @@
 """Focused tests for the handcrafted signature features.
 
-These nine features are the handcrafted half of the Stage 4 score-level fusion, so the
+These eight features are the handcrafted half of the Stage 4 score-level fusion, so the
 tests pin the contract the fusion code depends on: a fixed name order, values bounded to
 ``[0, 1]``, symmetry under argument swap, a maximal self-pair, and the single distance
-feature being inverted by :func:`hand_similarity_vector`.
+feature being inverted by :func:`hand_similarity_vector`. Skeleton topology gets its own
+group because the endpoint and junction counts are easy to get subtly wrong.
 """
 
 from __future__ import annotations
@@ -22,9 +23,15 @@ from preprocessing.signature_preprocessing import (
 from scoring.handcrafted_features import (
     DISTANCE_FEATURES,
     FEATURE_NAMES,
+    ORIENT_BINS,
     PROFILE_BINS,
     SIMILARITY_FEATURES,
+    ZONE_GRID_COARSE,
+    ZONE_GRID_FINE,
+    ZONE_GRID_MEDIUM,
     SignatureDescriptors,
+    _skeleton_topology,
+    _zhang_suen_thinning,
     binarize_ink,
     describe_image,
     describe_records,
@@ -59,19 +66,45 @@ def _signature_image(seed: int = 0, stroke: int = 2, shift: int = 0) -> np.ndarr
 
 
 class FeatureNameTests(unittest.TestCase):
-    def test_declares_nine_unique_features(self) -> None:
-        self.assertEqual(len(FEATURE_NAMES), 9)
-        self.assertEqual(len(set(FEATURE_NAMES)), 9)
+    def test_declares_eight_unique_features(self) -> None:
+        self.assertEqual(len(FEATURE_NAMES), 8)
+        self.assertEqual(len(set(FEATURE_NAMES)), 8)
         self.assertEqual(
             set(FEATURE_NAMES), set(SIMILARITY_FEATURES) | set(DISTANCE_FEATURES)
         )
-        self.assertEqual(len(SIMILARITY_FEATURES), 8)
+        self.assertEqual(len(SIMILARITY_FEATURES), 7)
         self.assertEqual(DISTANCE_FEATURES, ("x_slant_diff",))
 
-    def test_places_the_distance_feature_after_four_similarities(self) -> None:
-        self.assertEqual(FEATURE_NAMES[:4], SIMILARITY_FEATURES[:4])
-        self.assertEqual(FEATURE_NAMES[4], "x_slant_diff")
-        self.assertEqual(FEATURE_NAMES[5:], SIMILARITY_FEATURES[4:])
+    def test_drops_the_pen_dependent_stroke_width_feature(self) -> None:
+        # Mean stroke width tracks the pen, not the writer, so it must not be a feature.
+        self.assertNotIn("sim_stroke_width_similarity", FEATURE_NAMES)
+
+    def test_places_the_distance_feature_last(self) -> None:
+        self.assertEqual(FEATURE_NAMES, SIMILARITY_FEATURES + DISTANCE_FEATURES)
+        self.assertEqual(FEATURE_NAMES[-1], "x_slant_diff")
+
+    def test_retires_the_length_proxies_and_weak_skeleton_features(self) -> None:
+        # These measured the document (size) or the pen rather than the writer, and the
+        # two size ratios actively helped a same-length impostor score highly, so they
+        # must not come back into the fused vector.
+        for retired in (
+            "sim_ink_aspect_similarity",
+            "sim_density_similarity",
+            "sim_hu_similarity",
+            "x_endpoints_ratio",
+            "x_junctions_ratio",
+        ):
+            self.assertNotIn(retired, FEATURE_NAMES)
+
+    def test_promotes_the_zone_and_orientation_features(self) -> None:
+        for promoted in (
+            "sim_zone_8x8",
+            "sim_zone_4x4",
+            "sim_zone_3x3",
+            "sim_orient_hist",
+            "sim_slant_std",
+        ):
+            self.assertIn(promoted, FEATURE_NAMES)
 
 
 class BinarizeInkTests(unittest.TestCase):
@@ -104,8 +137,25 @@ class DescribeImageTests(unittest.TestCase):
         self.assertEqual(descriptors.h_profile.shape, (PROFILE_BINS,))
         self.assertEqual(descriptors.v_profile.shape, (PROFILE_BINS,))
         self.assertEqual(descriptors.hu.shape, (7,))
-        for value in (descriptors.aspect, descriptors.stroke_width, descriptors.slant):
+        self.assertEqual(descriptors.orient_hist.shape, (ORIENT_BINS,))
+        self.assertEqual(descriptors.zone_coarse.shape, (ZONE_GRID_COARSE ** 2,))
+        self.assertEqual(descriptors.zone_medium.shape, (ZONE_GRID_MEDIUM ** 2,))
+        self.assertEqual(descriptors.zone_fine.shape, (ZONE_GRID_FINE ** 2,))
+        for value in (descriptors.aspect, descriptors.slant, descriptors.slant_std):
             self.assertTrue(np.isfinite(value))
+        self.assertGreaterEqual(descriptors.slant_std, 0.0)
+
+    def test_histograms_are_l1_normalised(self) -> None:
+        # The pair similarities assume L1-normalised histograms, so an unnormalised zone
+        # or orientation histogram would silently bias every fused score.
+        descriptors = describe_image(_signature_image())
+        for histogram in (
+            descriptors.orient_hist,
+            descriptors.zone_coarse,
+            descriptors.zone_medium,
+            descriptors.zone_fine,
+        ):
+            self.assertAlmostEqual(float(histogram.sum()), 1.0, places=5)
 
     def test_keeps_masks_only_on_request(self) -> None:
         descriptors = describe_image(_signature_image(), keep_masks=True)
@@ -125,6 +175,41 @@ class DescribeImageTests(unittest.TestCase):
         self.assertLess(
             int(descriptors.skeleton.sum()), int(descriptors.ink_mask.sum()) // 2
         )
+
+
+class SkeletonTopologyTests(unittest.TestCase):
+    """Regression tests for the endpoint/junction counting.
+
+    ``x_endpoints_ratio`` and ``x_junctions_ratio`` are only meaningful if the skeleton
+    topology is right, so the counts are pinned on shapes whose answer is known. The
+    junction count must use the Rutovitz crossing number: a plain 8-neighbour count marks
+    every diagonal staircase pixel as a junction, which turned ``x_junctions_ratio`` into
+    a constant 1.0.
+    """
+
+    def test_a_straight_stroke_has_two_endpoints_and_no_junctions(self) -> None:
+        mask = np.zeros((60, 140), dtype=bool)
+        mask[26:35, 20:121] = True  # a 9 px thick, 100 px long horizontal stroke
+        endpoints, junctions, length = _skeleton_topology(_zhang_suen_thinning(mask))
+        self.assertEqual(endpoints, 2)
+        self.assertEqual(junctions, 0)
+        self.assertGreater(length, 90)
+
+    def test_a_closed_loop_has_no_endpoints_or_junctions(self) -> None:
+        canvas = np.zeros((120, 120), dtype=np.uint8)
+        cv2.circle(canvas, (60, 60), 40, 1, 9)  # a ring: no ends and no crossings
+        endpoints, junctions, length = _skeleton_topology(_zhang_suen_thinning(canvas > 0))
+        self.assertEqual(endpoints, 0)
+        self.assertEqual(junctions, 0)
+        self.assertGreater(length, 200)
+
+    def test_a_single_crossing_is_one_junction(self) -> None:
+        canvas = np.zeros((80, 80), dtype=np.uint8)
+        cv2.line(canvas, (40, 10), (40, 70), 1, 7)
+        cv2.line(canvas, (10, 40), (70, 40), 1, 7)
+        endpoints, junctions, _ = _skeleton_topology(_zhang_suen_thinning(canvas > 0))
+        self.assertEqual(endpoints, 4)
+        self.assertEqual(junctions, 1)
 
 
 class PairFeatureTests(unittest.TestCase):
