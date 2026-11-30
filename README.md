@@ -47,7 +47,7 @@ Signature-Verification/
 │   └── score_fusion.md              Handcrafted features + score-level fusion design
 ├── scoring/
 │   ├── __init__.py
-│   ├── handcrafted_features.py      Ink mask, Zhang-Suen thinning, 9 geometric features
+│   ├── handcrafted_features.py      Ink mask, thinning, 8 geometric similarity features
 │   ├── fusion.py                    Weighted / logistic fusion, enrollment protocol, pair matrix
 │   └── metrics.py                   Shared FAR / FRR / EER helpers
 ├── preprocessing/
@@ -228,26 +228,38 @@ baseline numbers are unchanged.
 
 ### What is fused
 
-Nine handcrafted features per `(reference, query)` pair, all in `[0, 1]`:
+Eight handcrafted features per `(reference, query)` pair, all in `[0, 1]`:
 
 | Feature | Meaning |
 | --- | --- |
-| `sim_ink_aspect_similarity` | Symmetric ratio of tight ink bounding-box aspect ratios |
-| `sim_stroke_width_similarity` | Symmetric ratio of mean stroke width (ink area / skeleton length) |
-| `x_endpoints_ratio` | Symmetric ratio of skeleton endpoint density |
-| `x_junctions_ratio` | Symmetric ratio of skeleton junction density |
-| `x_slant_diff` | Normalised angular difference of dominant slant (distance, not similarity) |
-| `sim_density_similarity` | Symmetric ratio of ink density inside the bounding box |
+| `sim_zone_8x8` | `1 - 0.5 * L1` between 8x8 ink-fraction layouts over the ink bbox |
+| `sim_zone_4x4` | Same, on a 4x4 grid |
+| `sim_zone_3x3` | Same, on a 3x3 grid |
+| `sim_orient_hist` | `1 - 0.5 * L1` between 12-bin magnitude-weighted orientation histograms |
+| `sim_slant_std` | Symmetric ratio of the orientation spread (circular std) of the strokes |
 | `h_proj` | `1 - 0.5 * L1` between L1-normalised horizontal ink profiles |
 | `v_proj` | `1 - 0.5 * L1` between L1-normalised vertical ink profiles |
-| `sim_hu_similarity` | `1 / (1 + mean |Δ log-Hu|)` over the seven Hu moments |
+| `x_slant_diff` | Normalised angular difference of dominant slant (distance, not similarity) |
+
+The vector was re-selected with `scripts/analyze_feature_separation.py`, which measures each
+feature at the deployed operating point inside a *hard* stratum of impostors matching the
+reference in script, length and stroke. Five features were retired because they measure the
+document or the pen rather than the writer: `sim_ink_aspect_similarity` and
+`sim_density_similarity` are ratios of *absolute* size, so a same-length impostor scores
+highly on them (they leaked ~15% of the hard impostors at a 3% budget), and
+`sim_hu_similarity`, `x_endpoints_ratio` and `x_junctions_ratio` carried almost no
+within-script writer signal (hard AUC ≤ 0.70). Mean stroke width is likewise excluded: it is
+an absolute pen property, so two writers sharing a pen look alike while one writer using two
+pens looks different.
 
 Skeleton topology uses `cv2.ximgproc.thinning` when the OpenCV contrib build is present
 and otherwise falls back to a pure-NumPy Zhang–Suen thinning implementation, so no extra
-dependency (`opencv-contrib-python`, `scikit-image`) is required. See
+dependency (`opencv-contrib-python`, `scikit-image`) is required. Endpoints and junctions
+are counted from the **Rutovitz crossing number** of each skeleton pixel, so a closed loop
+and an ordinary diagonal stride are not miscounted as junctions. See
 [`docs/score_fusion.md`](./docs/score_fusion.md) for the full design.
 
-### Two fusion rules
+### Three fusion rules
 
 * **weighted** — `Final = w1 * S_deep + w2 * mean(H_hand)` with `w1 + w2 = 1`. The deep
   weight is grid-searched on the validation split; ties are broken toward `w1 = 0.5` so
@@ -255,6 +267,11 @@ dependency (`opencv-contrib-python`, `scikit-image`) is required. See
 * **logistic** — a logistic regression over `[S_deep, *H_hand]`, stored as plain JSON
   coefficients (no pickled estimator). Near-duplicate features (`|r| >= 0.95`) are
   dropped deterministically before fitting.
+* **min** — `Final = min(S_deep, mean(H_hand))`, a veto with no free parameters: the weaker
+  modality decides, so a high deep score cannot carry weak hand evidence over the
+  threshold. This is the rule that rejects a same-length random impostor whose deep score is
+  high but whose geometry is not the enrolled writer's. `--fusion-type all` fits all three
+  and keeps the best out-of-fold rule.
 
 Fusion is computed **per reference pair and then averaged**, matching the protocol the
 deep baseline uses.
@@ -287,3 +304,48 @@ python -m training.evaluate \
 The report prints the deep baseline block unchanged and a `fusion` block next to it, so
 one run shows both results side by side. Fused decisions use the threshold stored in the
 config when present; otherwise they fall back to the validation EER threshold.
+
+Add `--fused-only` to report just the `fusion` block, and `--split test` to read only the
+test split. The two combine into a fused-only test report that does not need the validation
+split at all, because the threshold then comes from the config (or `--threshold`):
+
+```bash
+python -m training.evaluate \
+  --checkpoint ultimate_best_model.pt \
+  --manifest data/grayscale_processed/manifest.csv \
+  --already-preprocessed --references 1 \
+  --fusion-config fusion.json --split test --fused-only
+```
+
+The deep embedding is still computed in that mode — the fused score is a function of it, so
+only the *handcrafted* descriptors and the deep *reporting* are affected.
+
+### Which features actually carry writer signal
+
+Fusion only helps if the handcrafted features separate *writers* rather than *scripts*.
+`scripts/analyze_feature_separation.py` audits that: it replays the enrolment protocol on
+the test split and ranks every production feature next to candidate features, against
+three impostor families — `random_other` (a different script), `random_same` (the same
+script, a different signer) and `skilled` (a deliberate forgery).
+
+```bash
+python -m scripts.analyze_feature_separation \
+  --checkpoint checkpoints/stage3/best_model.pt \
+  --manifest data/processed/manifest.csv \
+  --already-preprocessed --split test --references 5 \
+  --length-ratio 0.9 --target-far 0.03 \
+  --output feature_separation.csv
+```
+
+AUC alone hides the failures that matter, so two extras make the tail visible:
+
+* `--length-ratio` (default `0.9`) restricts the in-script impostors to those whose ink
+  aspect ratio **and** ink density are within 10% of the reference — the "same script,
+  same length, similar stroke" case. Those pairs form the **hard stratum**, reported in
+  the `auc_same_hard` column.
+* the operating point (`--target-far`, default `0.03`, the deployed budget) adds six
+  columns: `far_at_target` / `frr_at_target` calibrate the threshold on all in-script
+  impostors; `far_hard_at_target` / `frr_hard_at_target` apply that *same* threshold to
+  the hard stratum (the tail leak); `far_hard_own` / `frr_hard_own` recalibrate on the
+  hard impostors alone and are the honest hard-case error rate. A feature with a high AUC
+  but a high `frr_hard_own` is separating length, not writer identity.

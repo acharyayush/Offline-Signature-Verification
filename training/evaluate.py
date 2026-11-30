@@ -12,12 +12,17 @@ When ``--fusion-config`` is supplied, the same protocol is repeated with the fus
 score from :mod:`scoring.fusion`. The deep-only baseline block is still reported
 unchanged, so one run shows both results side by side. Fused decisions use the
 threshold stored in the fusion config when the fitter recorded one, falling back to
-the validation EER threshold otherwise.
+the validation EER threshold otherwise. Pass ``--fused-only`` to report just the
+``fusion`` block, and ``--split test`` to read only the test split (then the threshold
+must come from the config or ``--threshold``, because there is no validation split to
+derive one from). The deep embedding is still computed either way: the fused score is a
+function of it.
 
 Usage:
     python -m training.evaluate --checkpoint checkpoints/cedar_v1/best_model.pt \
         --manifest data/processed/manifest.csv --already-preprocessed
     python -m training.evaluate ... --fusion-config checkpoints/fusion/fusion.json
+    python -m training.evaluate ... --fusion-config fusion.json --fused-only --split test
 """
 
 from __future__ import annotations
@@ -125,6 +130,24 @@ def main() -> None:
         help="Deterministic cap on random query pairs (default: use every pair).",
     )
     parser.add_argument(
+        "--fused-only",
+        action="store_true",
+        help=(
+            "Report only the fusion block. Requires --fusion-config. The deep embedding is "
+            "still computed, because the fused score is a function of it."
+        ),
+    )
+    parser.add_argument(
+        "--split",
+        choices=("both", "test"),
+        default="both",
+        help=(
+            "Which split(s) to read. 'both' (default) reads validation and test, so the "
+            "threshold can be derived on validation. 'test' reads only the test split and "
+            "requires --fused-only plus a stored or explicit threshold."
+        ),
+    )
+    parser.add_argument(
         "--target-far",
         type=float,
         default=None,
@@ -160,6 +183,15 @@ def main() -> None:
         raise ValueError("--threshold must be in [0, 1]")
     if args.threshold is not None and args.target_far is not None:
         raise ValueError("--threshold and --target-far are mutually exclusive")
+    if args.fused_only and args.fusion_config is None:
+        raise ValueError("--fused-only requires --fusion-config")
+    if args.split == "test" and not args.fused_only:
+        raise ValueError(
+            "--split test requires --fused-only: there is no validation split to derive a "
+            "deep threshold from"
+        )
+    if args.split == "test" and args.target_far is not None:
+        raise ValueError("--target-far needs the validation split; use --threshold instead")
 
     root = (args.image_root or args.manifest.parent).resolve()
     checkpoint = torch.load(args.checkpoint, map_location="cpu")
@@ -204,9 +236,14 @@ def main() -> None:
                 f"({len(hand_normalizer.mean)} datasets)"
             )
 
+    splits_to_read = [("val", {"val", "validation"}), ("test", {"test"})]
+    if args.split == "test":
+        # A fused-only test run with a stored threshold does not need the validation split,
+        # which halves the embedding cost.
+        splits_to_read = [("test", {"test"})]
     deep: dict[str, dict[str, np.ndarray]] = {}
     fused: dict[str, dict[str, np.ndarray]] = {}
-    for name, splits in (("val", {"val", "validation"}), ("test", {"test"})):
+    for name, splits in splits_to_read:
         records = read_split(args.manifest, root, splits)
         embeddings = embed_records(
             model,
@@ -253,69 +290,82 @@ def main() -> None:
     # Threshold from validation signers; "skilled" is the harder and more relevant case.
     # With --target-far the threshold is the largest one whose FAR on the validation
     # skilled forgeries meets the budget, which also minimises FRR subject to it.
-    validation_genuine = deep["val"]["deep_genuine"]
-    validation_skilled = deep["val"]["deep_skilled"]
-    _, validation_eer = eer_threshold(validation_genuine, validation_skilled)
-    if args.threshold is not None:
-        threshold = float(args.threshold)
-        validation_far = None
-        threshold_source = "fixed"
-    elif args.target_far is not None:
-        threshold, validation_far = threshold_at_far(validation_skilled, args.target_far)
-        threshold_source = "validation_target_far"
+    # ``--split test`` is only accepted together with ``--fused-only``, so whenever this
+    # block runs the validation split has been read.
+    if args.fused_only:
+        report: dict[str, object] = {"random_negative_scope": args.random_negatives}
     else:
-        threshold = float(eer_threshold(validation_genuine, validation_skilled)[0])
-        validation_far = None
-        threshold_source = "validation_eer"
-    report: dict[str, object] = {
-        "threshold_from_validation": threshold,
-        "threshold_source": threshold_source,
-        "validation_eer_skilled": validation_eer,
-        "random_negative_scope": args.random_negatives,
-        "test": _metrics(deep["test"], "deep", threshold),
-    }
-    if validation_far is not None:
-        report["target_far"] = args.target_far
-        report["validation_far_skilled_at_threshold"] = validation_far
+        validation_genuine = deep["val"]["deep_genuine"]
+        validation_skilled = deep["val"]["deep_skilled"]
+        _, validation_eer = eer_threshold(validation_genuine, validation_skilled)
+        if args.threshold is not None:
+            threshold = float(args.threshold)
+            validation_far = None
+            threshold_source = "fixed"
+        elif args.target_far is not None:
+            threshold, validation_far = threshold_at_far(validation_skilled, args.target_far)
+            threshold_source = "validation_target_far"
+        else:
+            threshold = float(eer_threshold(validation_genuine, validation_skilled)[0])
+            validation_far = None
+            threshold_source = "validation_eer"
+        report = {
+            "threshold_from_validation": threshold,
+            "threshold_source": threshold_source,
+            "validation_eer_skilled": validation_eer,
+            "random_negative_scope": args.random_negatives,
+            "test": _metrics(deep["test"], "deep", threshold),
+        }
+        if validation_far is not None:
+            report["target_far"] = args.target_far
+            report["validation_far_skilled_at_threshold"] = validation_far
 
     if scorer is not None and config is not None:
-        fused_genuine = fused["val"]["fused_genuine"]
-        fused_skilled = fused["val"]["fused_skilled"]
-        _, fused_val_eer = eer_threshold(fused_genuine, fused_skilled)
-        if args.threshold is not None:
-            fused_threshold = float(args.threshold)
-            fused_val_far = None
-        elif args.target_far is not None:
-            fused_threshold, fused_val_far = threshold_at_far(
-                fused_skilled, args.target_far
-            )
-        else:
-            fused_threshold = float(eer_threshold(fused_genuine, fused_skilled)[0])
-            fused_val_far = None
+        # The threshold the validation split would give, when that split was read at all.
+        fused_threshold: float | None = None
+        fused_val_eer: float | None = None
+        fused_val_far: float | None = None
+        if args.split == "both":
+            fused_genuine = fused["val"]["fused_genuine"]
+            fused_skilled = fused["val"]["fused_skilled"]
+            _, fused_val_eer = eer_threshold(fused_genuine, fused_skilled)
+            if args.threshold is None and args.target_far is not None:
+                fused_threshold, fused_val_far = threshold_at_far(
+                    fused_skilled, args.target_far
+                )
+            elif args.threshold is None:
+                fused_threshold = float(eer_threshold(fused_genuine, fused_skilled)[0])
         # Prefer the threshold the fitter measured out-of-fold; fall back to the
         # validation split when the config carries no calibrated threshold.
         if args.threshold is not None:
             applied = float(args.threshold)
-            threshold_source = "fixed"
+            applied_source = "fixed"
         elif config.threshold is not None:
             applied = float(config.threshold)
-            threshold_source = "fusion_config_out_of_fold"
-        else:
+            applied_source = "fusion_config_out_of_fold"
+        elif fused_threshold is not None:
             applied = fused_threshold
-            threshold_source = (
+            applied_source = (
                 "validation_target_far" if args.target_far is not None else "validation_eer"
+            )
+        else:
+            raise SystemExit(
+                "no fused threshold available: pass --threshold, or use a fusion config "
+                "that stores a calibrated threshold"
             )
         fusion_report: dict[str, object] = {
             "config": str(Path(args.fusion_config).expanduser().resolve()),  # type: ignore[union-attr]
             "type": config.type,
             "features": list(config.features),
             "dropped_features": list(config.dropped_features),
-            "threshold_from_validation": fused_threshold,
-            "threshold_used": applied,
-            "threshold_source": threshold_source,
-            "validation_eer_skilled": fused_val_eer,
-            "test": _metrics(fused["test"], "fused", applied),
         }
+        if fused_threshold is not None:
+            fusion_report["threshold_from_validation"] = fused_threshold
+        fusion_report["threshold_used"] = applied
+        fusion_report["threshold_source"] = applied_source
+        if fused_val_eer is not None:
+            fusion_report["validation_eer_skilled"] = fused_val_eer
+        fusion_report["test"] = _metrics(fused["test"], "fused", applied)
         if fused_val_far is not None:
             fusion_report["target_far"] = args.target_far
             fusion_report["validation_far_skilled_at_threshold"] = fused_val_far

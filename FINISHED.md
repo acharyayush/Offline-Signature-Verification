@@ -89,16 +89,23 @@ Four claims in `docs/score_fusion.md` did not match the code and were corrected:
 ```
 preprocessed 192x384 grayscale  ──┬─► ConvNeXt-Tiny encoder ──► 512-D embedding ──► cosine sim ──┐
                                   │                                                             ├─► fusion ──► score ──► threshold ──► accept/reject
-                                  └─► describe_image() ──► 9 features ──► pair features ────────┘
+                                  └─► describe_image() ──► 8 features ──► pair features ────────┘
 ```
 
-* **Features** (all in `[0, 1]`; eight similarities, `x_slant_diff` is a distance):
-  `sim_ink_aspect_similarity`, `sim_stroke_width_similarity`, `x_endpoints_ratio`,
-  `x_junctions_ratio`, `x_slant_diff`, `sim_density_similarity`, `h_proj`, `v_proj`,
-  `sim_hu_similarity`.
-* **Rules**: `weighted` (`w1*S_deep + w2*mean(H_hand)`, `w1+w2=1`) and `logistic`
-  (plain-JSON coefficients, no pickled estimator). Near-duplicates (`|r| >= 0.95`) are
-  dropped deterministically before fitting.
+* **Features** (all in `[0, 1]`; seven similarities, `x_slant_diff` is a distance):
+  `sim_zone_8x8`, `sim_zone_4x4`, `sim_zone_3x3`, `sim_orient_hist`, `sim_slant_std`,
+  `h_proj`, `v_proj`, `x_slant_diff`.
+  The vector was re-selected after a per-feature separation audit at the deployed operating
+  point (see `docs/score_fusion.md`): `sim_ink_aspect_similarity` and
+  `sim_density_similarity` were retired because a same-length impostor scores highly on
+  them, and `sim_hu_similarity`, `x_endpoints_ratio`, `x_junctions_ratio` carried almost no
+  within-script writer signal. Mean stroke width (`sim_stroke_width_similarity`) was removed
+  earlier: it tracks the pen rather than the writer. Endpoints and junctions are counted from
+  the Rutovitz crossing number.
+* **Rules**: `weighted` (`w1*S_deep + w2*mean(H_hand)`, `w1+w2=1`), `logistic` (plain-JSON
+  coefficients, no pickled estimator) and `min` (`min(S_deep, mean(H_hand))`, a
+  parameter-free veto that stops a high deep score carrying weak hand evidence over the
+  threshold). Near-duplicates (`|r| >= 0.95`) are dropped deterministically before fitting.
 * **Protocol**: fusion is computed **per reference pair and then averaged**, matching the
   deep baseline's protocol, so the comparison is apples-to-apples.
 * **Threshold**: chosen by signer-grouped cross-validation on the **validation split only**
@@ -532,8 +539,9 @@ python -m unittest discover -s tests -t .
 
 * The fusion features are hand-designed and were only smoke-tested; their real value on
   skilled forgeries is unproven until a trained checkpoint is evaluated.
-* `sim_stroke_width_similarity` is ink area over skeleton length — a proxy that is
-  sensitive to binarisation and to scan resolution.
+* Endpoint and junction counts are derived from the thinned skeleton, so they are
+  sensitive to binarisation and to scan resolution. Mean stroke width, which was even more
+  sensitive, has been removed because it tracks the pen rather than the writer.
 * Slant is estimated globally per image; a signature with two conflicting stroke
   directions will average them into one number.
 * Thresholds are signer-disjoint-validated but not session- or scanner-disjoint; a change
@@ -643,7 +651,7 @@ unvalidated mapping.
 
 ### 8.7 Optional: more features
 
-The nine features are cheap and interpretable. If 6.2 shows the fused model is limited by
+The eight features are cheap and interpretable. If 6.2 shows the fused model is limited by
 the handcrafted branch, the next candidates are curvature/loop statistics and
 stroke-width variance along the skeleton. Do not add features before 6.2 — without a
 measured gap there is no way to know whether the feature helps.

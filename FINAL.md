@@ -223,8 +223,8 @@ is `1 - 0.5*L1` over 128-bin profiles, `_hu_similarity` compares log-Hu moments,
 `_dominant_slant` (line 183) is a single global angle per image. All are absolute, so
 their typical value depends on the script. `pair_features` (line 343) then feeds one
 global weight and one global threshold, which is a compromise across scripts.
-`FINISHED.md` already flags `sim_stroke_width_similarity` as sensitive to binarisation and
-scan resolution.
+`FINISHED.md` also flagged `sim_stroke_width_similarity`, which has since been removed
+because it tracks the pen rather than the writer.
 
 ### 3.5 Summary
 
@@ -291,7 +291,7 @@ objective moves to the reported unit. A test asserts this invariance
 
 ### S3 — Per-dataset handcrafted normalisation (`--normalize-hand dataset`, opt-in)
 
-**Why.** P12. The nine handcrafted features are absolute, so their scale differs between
+**Why.** P12. The eight handcrafted features are absolute, so their scale differs between
 scripts and one global weight/threshold is a compromise.
 
 **What.** `scoring/fusion.HandNormalizer` z-scores each feature with the mean/std of the

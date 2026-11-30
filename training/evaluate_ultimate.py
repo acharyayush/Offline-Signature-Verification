@@ -42,7 +42,7 @@ Operating point: by default a fixed threshold of ``0.823`` is applied
 largest threshold whose combined-impostor FAR meets a budget.
 
 Score-level fusion (optional). With ``--fusion-config`` every pair is also scored by the
-fused rule from :mod:`scoring.fusion` (the deep cosine plus the nine handcrafted features)
+fused rule from :mod:`scoring.fusion` (the deep cosine plus the eight handcrafted features)
 and a ``fusion`` block with its own FAR / FRR / EER is added next to the deep baseline, both
 pooled and per dataset. The fused operating point is taken from ``--fused-threshold``, then
 the threshold the fitter stored in the config, then ``--threshold``, then
@@ -266,7 +266,7 @@ def iter_fused_pair_scores(
     """Yield ``(first, second, pair_kind, fused_score)`` for every comparison pair.
 
     Mirrors :func:`iter_pair_scores` but replaces the cosine score with the fused rule from
-    :mod:`scoring.fusion`: the pair's nine handcrafted features are combined with its deep
+    :mod:`scoring.fusion`: the pair's eight handcrafted features are combined with its deep
     cosine score. When a ``hand_normalizer`` is present the features are standardised with
     the *query* row's dataset, exactly as :func:`scoring.fusion.score_queries` does, so the
     fused score is computed in the space the config was fitted in.
