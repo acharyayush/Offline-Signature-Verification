@@ -14,6 +14,7 @@ from training.stage3_metric_learning import (
     SiameseSignatureModel,
     SignatureRecord,
     load_manifest,
+    multi_similarity_loss,
     triplet_loss,
 )
 
@@ -354,6 +355,152 @@ class SiameseModelTests(unittest.TestCase):
         image = torch.randn(2, 3, 192, 384)
         similarity = self.model.compare(image, image)
         self.assertTrue(torch.allclose(similarity, torch.ones(2), atol=1e-5))
+
+
+class PKBatchSamplerStratificationTests(unittest.TestCase):
+    def _records(self):
+        records = []
+        for signer in ("s0", "s1", "s2", "s3", "t0", "t1", "t2", "t3"):
+            for index in range(2):
+                records.append(
+                    SignatureRecord(Path(f"{signer}-{index}.png"), signer, False)
+                )
+        return records
+
+    def _strata(self) -> dict[str, str]:
+        strata = {f"s{i}": "A|a0|d0" for i in range(4)}
+        strata.update({f"t{i}": "B|a0|d0" for i in range(4)})
+        return strata
+
+    def test_homogeneous_batches_stay_within_one_stratum(self) -> None:
+        records = self._records()
+        strata = self._strata()
+        sampler = PKBatchSampler(
+            records,
+            signers_per_batch=4,
+            genuine_per_signer=2,
+            seed=1,
+            strata=strata,
+            homogeneous_probability=1.0,
+        )
+        for batch in sampler:
+            signers = {records[index].signer_id for index in batch}
+            self.assertEqual(len({strata[signer] for signer in signers}), 1)
+
+    def test_homogeneous_batch_is_never_short(self) -> None:
+        records = self._records()
+        sampler = PKBatchSampler(
+            records,
+            signers_per_batch=6,
+            genuine_per_signer=2,
+            seed=2,
+            strata=self._strata(),
+            homogeneous_probability=1.0,
+        )
+        for batch in sampler:
+            self.assertEqual(len(batch), 12)
+
+    def test_zero_probability_matches_uniform_sampling(self) -> None:
+        records = self._records()
+        stratified = PKBatchSampler(
+            records,
+            signers_per_batch=4,
+            genuine_per_signer=2,
+            seed=3,
+            strata=self._strata(),
+            homogeneous_probability=0.0,
+        )
+        plain = PKBatchSampler(
+            records, signers_per_batch=4, genuine_per_signer=2, seed=3
+        )
+        self.assertEqual(list(iter(stratified)), list(iter(plain)))
+
+    def test_hard_batch_co_locates_anchor_and_mined_negative(self) -> None:
+        records = self._records()
+        sampler = PKBatchSampler(
+            records, signers_per_batch=2, genuine_per_signer=2, seed=4
+        )
+        sampler.set_hard_pairs({0: [8]})  # s0 anchor -> t0 impostor (index 8)
+        sampler.hard_batch_probability = 1.0
+        batch = next(iter(sampler))
+        self.assertEqual({records[index].signer_id for index in batch}, {"s0", "t0"})
+
+    def test_positive_mining_uses_the_installed_order(self) -> None:
+        records = self._records()
+        sampler = PKBatchSampler(
+            records, signers_per_batch=8, genuine_per_signer=2, seed=5
+        )
+        sampler.positive_mining = "hardest"
+        sampler.set_positive_order({"s0": [1, 0]})
+        batch = next(iter(sampler))
+        chosen = [index for index in batch if records[index].signer_id == "s0"]
+        self.assertEqual(chosen, [1, 0])
+
+    def test_rejects_bad_homogeneous_probability(self) -> None:
+        with self.assertRaises(ValueError):
+            PKBatchSampler(
+                self._records(),
+                signers_per_batch=2,
+                genuine_per_signer=2,
+                homogeneous_probability=1.5,
+            )
+
+
+class MultiSimilarityLossTests(unittest.TestCase):
+    def _normalized(self, rows):
+        return torch.nn.functional.normalize(torch.tensor(rows, dtype=torch.float32), dim=1)
+
+    def test_every_negative_receives_gradient(self) -> None:
+        embeddings = self._normalized(
+            [[1.0, 0.0], [0.99, 0.14], [0.0, 1.0], [0.7, 0.7]]
+        ).requires_grad_(True)
+        signer_ids = torch.tensor([0, 0, 1, 1])
+        is_forgery = torch.tensor([False, False, False, False])
+        loss, _ = multi_similarity_loss(
+            embeddings, signer_ids, is_forgery, beta=4.0, base=0.5
+        )
+        loss.backward()
+        # Unlike the single-hardest-negative triplet loss, the easy negative (index 2)
+        # also gets gradient.
+        self.assertNotEqual(float(embeddings.grad[2].abs().sum()), 0.0)
+        self.assertNotEqual(float(embeddings.grad[3].abs().sum()), 0.0)
+
+    def test_harder_negative_contributes_more(self) -> None:
+        def value(hard: bool) -> float:
+            negative = [0.7, 0.7] if hard else [0.0, 1.0]
+            embeddings = self._normalized(
+                [[1.0, 0.0], [0.99, 0.14], negative, negative]
+            )
+            ids = torch.tensor([0, 0, 1, 1])
+            loss, _ = multi_similarity_loss(
+                embeddings, ids, torch.tensor([False] * 4), beta=40.0, base=0.5
+            )
+            return float(loss)
+
+        self.assertGreater(value(True), value(False))
+
+    def test_reports_forgery_metrics_under_split_pool(self) -> None:
+        embeddings = self._normalized(
+            [[1.0, 0.0], [0.99, 0.14], [0.0, 1.0], [0.1, 0.99], [0.9, 0.1]]
+        )
+        signer_ids = torch.tensor([0, 0, 1, 1, 0])
+        is_forgery = torch.tensor([False, False, False, False, True])
+        _, metrics = multi_similarity_loss(
+            embeddings, signer_ids, is_forgery, beta=4.0
+        )
+        self.assertIn("mean_identity_negative", metrics)
+        self.assertGreater(metrics["forgery_coverage"].item(), 0)
+
+    def test_rejects_bad_temperature_and_pool(self) -> None:
+        embeddings = self._normalized([[1.0, 0.0], [0.99, 0.14], [0.0, 1.0]])
+        signer_ids = torch.tensor([0, 0, 1])
+        is_forgery = torch.tensor([False, False, False])
+        with self.assertRaises(ValueError):
+            multi_similarity_loss(embeddings, signer_ids, is_forgery, beta=0.0)
+        with self.assertRaises(ValueError):
+            multi_similarity_loss(
+                embeddings, signer_ids, is_forgery, negative_pool="bogus"  # type: ignore[arg-type]
+            )
 
 
 if __name__ == "__main__":

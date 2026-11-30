@@ -275,6 +275,9 @@ class PKBatchSampler(Sampler[list[int]]):
         forgeries_per_signer: int = 0,
         seed: int = 42,
         signer_groups: Mapping[str, str] | None = None,
+        strata: Mapping[str, str] | None = None,
+        homogeneous_probability: float = 0.0,
+        homogeneous_fallback: Literal["same_script", "global"] = "same_script",
     ) -> None:
         if signers_per_batch < 2:
             raise ValueError("signers_per_batch must be at least 2")
@@ -314,6 +317,36 @@ class PKBatchSampler(Sampler[list[int]]):
             if group is not None:
                 self.grouped_signers.setdefault(group, []).append(signer)
 
+        if not 0.0 <= homogeneous_probability <= 1.0:
+            raise ValueError("homogeneous_probability must be in [0, 1]")
+        if homogeneous_fallback not in {"same_script", "global"}:
+            raise ValueError("homogeneous_fallback must be 'same_script' or 'global'")
+        # Script- and length-stratified batches. ``strata`` maps a signer to a
+        # "<script>|a<band>|d<band>" key; the script part tops a short stratum up so the
+        # batch still leans on the hard (same-script, same-length) negatives.
+        self.strata = dict(strata or {})
+        self.homogeneous_probability = float(homogeneous_probability)
+        self.homogeneous_fallback = homogeneous_fallback
+        self.stratum_signers: dict[str, list[str]] = {}
+        self.script_of: dict[str, str] = {}
+        for signer in self.eligible_signers:
+            key = self.strata.get(signer)
+            if key is None:
+                continue
+            self.stratum_signers.setdefault(key, []).append(signer)
+            self.script_of[signer] = key.split("|", 1)[0]
+        # Index -> signer, so a mined record index can be turned back into a signer.
+        self.signer_of_index: list[str] = [record.signer_id for record in records]
+        self.eligible_set = set(self.eligible_signers)
+
+        # Optional mined hard pairs (anchor index -> hardest impostor indices) and the
+        # per-signer positive ordering. Both are installed by the training loop via
+        # ``set_hard_pairs`` / ``set_positive_order`` and are empty by default.
+        self.hard_pairs: dict[int, list[int]] = {}
+        self.hard_batch_probability = 0.0
+        self.positive_order: dict[str, list[int]] = {}
+        self.positive_mining: Literal["random", "hardest", "easy-positive"] = "random"
+
     def __len__(self) -> int:
         # Number of batches per epoch; signers are sampled anew for each batch.
         return max(1, (len(self.eligible_signers) + self.signers_per_batch - 1) // self.signers_per_batch)
@@ -322,14 +355,54 @@ class PKBatchSampler(Sampler[list[int]]):
         """Change the deterministic sampling sequence for the next epoch."""
         self.epoch = epoch
 
-    def _sample_signers(self, rng: random.Random) -> list[str]:
-        """Pick ``signers_per_batch`` signers, optionally balanced across datasets.
+    def _top_up(self, chosen: list[str], rng: random.Random, *, script: str | None) -> list[str]:
+        """Fill a short stratum up, preferring its own script, then globally."""
+        taken = set(chosen)
+        needed = self.signers_per_batch - len(chosen)
+        if needed <= 0:
+            return chosen
+        if script is not None and self.homogeneous_fallback == "same_script":
+            same = [
+                signer
+                for signer in self.eligible_signers
+                if signer not in taken and self.script_of.get(signer) == script
+            ]
+            take = min(needed, len(same))
+            if take:
+                picked = rng.sample(same, take)
+                chosen.extend(picked)
+                taken.update(picked)
+                needed -= take
+        if needed > 0:
+            remaining = [signer for signer in self.eligible_signers if signer not in taken]
+            chosen.extend(rng.sample(remaining, needed))
+        return chosen
 
-        Without ``signer_groups`` signers are sampled uniformly, so a dataset that holds
-        more signers contributes proportionally more of every batch and its script
-        dominates the gradient. With groups, each dataset contributes an equal quota as far
-        as its size allows, and any shortfall is topped up uniformly.
+    def _sample_homogeneous(self, rng: random.Random) -> list[str]:
+        """Draw one stratum, so a batch's identity negatives are same-script and same-length."""
+        keys = list(self.stratum_signers)
+        weights = [len(self.stratum_signers[key]) for key in keys]
+        key = rng.choices(keys, weights=weights, k=1)[0]
+        candidates = list(self.stratum_signers[key])
+        rng.shuffle(candidates)
+        chosen = candidates[: self.signers_per_batch]
+        return self._top_up(chosen, rng, script=key.split("|", 1)[0])
+
+    def _sample_signers(self, rng: random.Random) -> list[str]:
+        """Pick ``signers_per_batch`` signers for one batch.
+
+        Three modes, in priority order: a script/length-homogeneous stratum (with
+        probability ``homogeneous_probability``, so the batch's identity negatives are the
+        hard within-stratum impostors); the dataset-balanced quota (``signer_groups``); or
+        uniform sampling. The homogeneous and balanced paths both top up from the wider
+        pool so a batch is never short.
         """
+        if (
+            self.stratum_signers
+            and self.homogeneous_probability > 0.0
+            and rng.random() < self.homogeneous_probability
+        ):
+            return self._sample_homogeneous(rng)
         if not self.grouped_signers:
             return rng.sample(self.eligible_signers, self.signers_per_batch)
 
@@ -350,19 +423,95 @@ class PKBatchSampler(Sampler[list[int]]):
             chosen.extend(rng.sample(remaining, self.signers_per_batch - len(chosen)))
         return chosen
 
+    def set_hard_pairs(self, hard_pairs: Mapping[int, Sequence[int]] | None) -> None:
+        """Install mined hard negatives (``anchor index -> [negative index, ...]``)."""
+        self.hard_pairs = {
+            int(anchor): [int(index) for index in negatives]
+            for anchor, negatives in (hard_pairs or {}).items()
+        }
+
+    def set_positive_order(self, positive_order: Mapping[str, Sequence[int]] | None) -> None:
+        """Install a per-signer ordering of genuine indices used by positive mining."""
+        self.positive_order = {
+            signer: [int(index) for index in indices]
+            for signer, indices in (positive_order or {}).items()
+        }
+
+    def _positive_indices(self, signer: str, rng: random.Random) -> list[int]:
+        """Return ``genuine_per_signer`` genuine indices for ``signer``.
+
+        ``positive_mining="random"`` draws uniformly; ``"hardest"``/``"easy-positive"`` take
+        the first ``K`` of the signer's pre-computed order (from
+        :func:`training.hard_mining.order_positives`), falling back to a uniform draw when
+        the order is missing or short.
+        """
+        groups = self.by_signer[signer][False]
+        if self.positive_mining != "random" and self.positive_order:
+            ordered = self.positive_order.get(signer)
+            if ordered:
+                available = set(groups)
+                picks = [
+                    index for index in ordered if index in available
+                ][: self.genuine_per_signer]
+                if len(picks) == self.genuine_per_signer:
+                    return picks
+        return rng.sample(groups, self.genuine_per_signer)
+
+    def _batch_indices(self, signer_batch: Sequence[str], rng: random.Random) -> list[int]:
+        """Expand a signer list into record indices (genuine + up to F forgeries each)."""
+        indices: list[int] = []
+        for signer in signer_batch:
+            groups = self.by_signer[signer]
+            indices.extend(self._positive_indices(signer, rng))
+            # Not every signer has forgeries; use all available up to the cap.
+            forgery_count = min(self.forgeries_per_signer, len(groups[True]))
+            if forgery_count:
+                indices.extend(rng.sample(groups[True], forgery_count))
+        return indices
+
+    def _hard_batch(self, rng: random.Random) -> list[int] | None:
+        """Build a batch that co-locates anchors with their mined hard impostors.
+
+        Signers are collected from a shuffled run of mined anchors and their negatives until
+        ``signers_per_batch`` distinct *eligible* signers are found, then expanded as usual.
+        Returns ``None`` when fewer than two signers are available, so the caller falls back.
+        """
+        anchors = list(self.hard_pairs)
+        if not anchors:
+            return None
+        rng.shuffle(anchors)
+        signers: list[str] = []
+        seen: set[str] = set()
+        for anchor in anchors:
+            for index in [anchor, *self.hard_pairs[anchor]]:
+                if index >= len(self.signer_of_index):
+                    continue
+                signer = self.signer_of_index[index]
+                if signer in seen or signer not in self.eligible_set:
+                    continue
+                seen.add(signer)
+                signers.append(signer)
+                if len(signers) >= self.signers_per_batch:
+                    break
+            if len(signers) >= self.signers_per_batch:
+                break
+        if len(signers) < 2:
+            return None
+        return self._batch_indices(signers, rng)
+
     def __iter__(self) -> Iterator[list[int]]:
         # A local seeded RNG makes each epoch reproducible without changing global RNG.
         rng = random.Random(self.seed + self.epoch)
         for _ in range(len(self)):
-            signer_batch = self._sample_signers(rng)
-            indices: list[int] = []
-            for signer in signer_batch:
-                groups = self.by_signer[signer]
-                indices.extend(rng.sample(groups[False], self.genuine_per_signer))
-                # Not every signer has forgeries; use all available up to the cap.
-                forgery_count = min(self.forgeries_per_signer, len(groups[True]))
-                if forgery_count:
-                    indices.extend(rng.sample(groups[True], forgery_count))
+            indices: list[int] | None = None
+            if (
+                self.hard_pairs
+                and self.hard_batch_probability > 0.0
+                and rng.random() < self.hard_batch_probability
+            ):
+                indices = self._hard_batch(rng)
+            if indices is None:
+                indices = self._batch_indices(self._sample_signers(rng), rng)
             yield indices
 
 
@@ -599,6 +748,162 @@ def triplet_loss(
         "mean_forgery_negative": mean_forgery_negative,
         "forgery_coverage": has_forgery.float().mean().detach(),
         "active_fraction": active.float().mean().detach(),
+    }
+
+
+def _multi_similarity_term(
+    similarity: Tensor,
+    mask: Tensor,
+    *,
+    temperature: float,
+    base: float,
+    positive: bool,
+) -> Tensor:
+    """Return the per-anchor multi-similarity term for one candidate set.
+
+    ``(1/temperature) * log(1 + sum_j exp(±temperature * (S_j - base)))``, computed with
+    ``logsumexp`` so large temperature values cannot overflow. The sign is negative for
+    positives (they should be *more* similar than ``base``) and positive for negatives
+    (they should be *less* similar). Masked candidates contribute nothing.
+    """
+    if positive:
+        exponent = temperature * (base - similarity)
+    else:
+        exponent = temperature * (similarity - base)
+    exponent = exponent.masked_fill(~mask, float("-inf"))
+    return F.softplus(torch.logsumexp(exponent, dim=1)) / temperature
+
+
+def multi_similarity_loss(
+    embeddings: Tensor,
+    signer_ids: Tensor,
+    is_forgery: Tensor,
+    *,
+    alpha: float = 2.0,
+    beta: float = 40.0,
+    base: float = 0.5,
+    negative_pool: NegativePool = "split",
+    forgery_weight: float = 1.0,
+) -> tuple[Tensor, dict[str, Tensor]]:
+    """Multi-similarity loss over the same split identity/forgery pools as ``triplet_loss``.
+
+    ``triplet_loss`` acts on the single closest negative per anchor, so most of a batch's
+    identity negatives contribute nothing and the gradient depends on the noisy,
+    composition-dependent argmin. The multi-similarity loss (Wang et al., *Multi-Similarity
+    Loss*, CVPR 2019) instead weights **every** candidate by its relative hardness, so all
+    the hard impostors a batch contains push on the embedding -- which is what makes the
+    hard-random (same script/length/pen) case learnable.
+
+    Positives are other genuine samples of the anchor's signer. ``negative_pool="split"``
+    (default) mines the cross-signer genuine pool and the same-signer forgery pool
+    separately and adds the losses, exactly like ``triplet_loss``; ``"union"`` merges them.
+
+    Args:
+        embeddings: ``(N, D)`` L2-normalised embeddings for the batch.
+        signer_ids: ``(N,)`` signer index per sample.
+        is_forgery: ``(N,)`` bool, ``True`` for skilled forgeries.
+        alpha: Temperature of the positive term. Larger focuses on the hardest positives.
+        beta: Temperature of the negative term. Larger focuses on the hardest negatives.
+        base: Margin ``lambda``: the similarity around which positives and negatives are
+            pushed apart (``0.5`` on the cosine scale is the paper's default).
+        negative_pool: ``"split"`` (default) or ``"union"``.
+        forgery_weight: Weight of the forgery term; combined as ``(id + w * forg)/(1 + w)``.
+
+    Returns:
+        The scalar loss and detached diagnostics, matching ``triplet_loss`` so ``_run_epoch``
+        can log either objective unchanged.
+    """
+    if embeddings.ndim != 2 or signer_ids.ndim != 1 or is_forgery.ndim != 1:
+        raise ValueError("expected 2D embeddings and 1D signer/forgery labels")
+    if embeddings.shape[0] != signer_ids.shape[0] or embeddings.shape[0] != is_forgery.shape[0]:
+        raise ValueError("embeddings and labels must have the same batch size")
+    if alpha <= 0 or beta <= 0:
+        raise ValueError("alpha and beta must be positive")
+    if base < 0:
+        raise ValueError("base must be non-negative")
+    if negative_pool not in {"split", "union"}:
+        raise ValueError(f"unsupported negative pool: {negative_pool}")
+    if forgery_weight < 0:
+        raise ValueError("forgery_weight must be non-negative")
+
+    # Embeddings are unit-length, so the Gram matrix is the cosine similarity.
+    similarity = embeddings @ embeddings.T
+    same_signer = signer_ids[:, None].eq(signer_ids[None, :])
+    genuine = ~is_forgery.bool()
+    not_self = ~torch.eye(len(signer_ids), dtype=torch.bool, device=signer_ids.device)
+    positives = same_signer & genuine[None, :] & not_self
+    identity_pool = (~same_signer) & genuine[None, :]
+    forgery_pool = same_signer & is_forgery.bool()[None, :]
+    anchors = torch.where(genuine)[0]
+
+    positive_mask = positives[anchors]
+    identity_mask = identity_pool[anchors]
+    forgery_mask = forgery_pool[anchors]
+    if torch.any(positive_mask.sum(dim=1) == 0):
+        raise ValueError("each genuine anchor needs another genuine sample from its signer")
+    if torch.any(identity_mask.sum(dim=1) == 0):
+        raise ValueError(
+            "each genuine anchor needs a genuine sample from another signer; "
+            "increase --signers-per-batch"
+        )
+
+    anchor_similarity = similarity[anchors]
+    positive_term = _multi_similarity_term(
+        anchor_similarity, positive_mask, temperature=alpha, base=base, positive=True
+    )
+    identity_negative_term = _multi_similarity_term(
+        anchor_similarity, identity_mask, temperature=beta, base=base, positive=False
+    )
+    hardest_positive = (
+        anchor_similarity.masked_fill(~positive_mask, float("inf")).min(dim=1).values
+    )
+    hardest_identity = (
+        anchor_similarity.masked_fill(~identity_mask, float("-inf")).max(dim=1).values
+    )
+    has_forgery = forgery_mask.any(dim=1)
+    if bool(has_forgery.any()):
+        forgery_negative_term = _multi_similarity_term(
+            anchor_similarity, forgery_mask, temperature=beta, base=base, positive=False
+        )
+        hardest_forgery = (
+            anchor_similarity.masked_fill(~forgery_mask, float("-inf")).max(dim=1).values
+        )
+        mean_forgery_negative = hardest_forgery[has_forgery].mean().detach()
+    else:
+        forgery_negative_term = torch.zeros_like(identity_negative_term)
+        mean_forgery_negative = torch.zeros((), dtype=identity_negative_term.dtype)
+
+    if negative_pool == "union":
+        union_mask = identity_mask | forgery_mask
+        union_term = _multi_similarity_term(
+            anchor_similarity, union_mask, temperature=beta, base=base, positive=False
+        )
+        per_anchor_loss = positive_term + union_term
+        return per_anchor_loss.mean(), {
+            "mean_positive": hardest_positive.mean().detach(),
+            "mean_negative": hardest_identity.mean().detach(),
+            "mean_identity_negative": hardest_identity.mean().detach(),
+            "mean_forgery_negative": mean_forgery_negative,
+            "forgery_coverage": has_forgery.float().mean().detach(),
+            "active_fraction": (per_anchor_loss > 0).float().mean().detach(),
+        }
+
+    identity_per_anchor = positive_term + identity_negative_term
+    forgery_per_anchor = positive_term + forgery_negative_term
+    identity_loss = identity_per_anchor.mean()
+    forgery_loss = (
+        forgery_per_anchor[has_forgery].mean()
+        if bool(has_forgery.any())
+        else torch.zeros((), dtype=identity_loss.dtype)
+    )
+    loss = (identity_loss + forgery_weight * forgery_loss) / (1.0 + forgery_weight)
+    return loss, {
+        "mean_positive": hardest_positive.mean().detach(),
+        "mean_negative": hardest_identity.mean().detach(),
+        "mean_identity_negative": hardest_identity.mean().detach(),
+        "mean_forgery_negative": mean_forgery_negative,
+        "forgery_coverage": has_forgery.float().mean().detach(),
+        "active_fraction": (identity_per_anchor > 0).float().mean().detach(),
     }
 
 

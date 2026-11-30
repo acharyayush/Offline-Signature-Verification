@@ -27,7 +27,14 @@ from training.stage3_metric_learning import (
     dataset_labels,
     embed_records,
     load_manifest,
+    multi_similarity_loss,
     triplet_loss,
+)
+from training.hard_mining import (
+    embedding_snapshot,
+    mine_hard_negatives,
+    order_positives,
+    signer_strata,
 )
 
 
@@ -49,6 +56,10 @@ def _run_epoch(
     optimizer: torch.optim.Optimizer | None = None,
     negative_pool: NegativePool = "split",
     forgery_weight: float = 1.0,
+    loss_name: Literal["triplet", "multi-similarity"] = "triplet",
+    ms_alpha: float = 2.0,
+    ms_beta: float = 40.0,
+    ms_base: float = 0.5,
 ) -> dict[str, float]:
     training = optimizer is not None
     model.train(training)
@@ -64,25 +75,37 @@ def _run_epoch(
 
         with torch.set_grad_enabled(training):
             embeddings = model(images)
-            loss, metrics = triplet_loss(
-                embeddings,
-                signer_ids,
-                is_forgery,
-                margin=margin,
-                mining=mining,
-                negative_pool=negative_pool,
-                forgery_weight=forgery_weight,
-            )
+            if loss_name == "multi-similarity":
+                loss_value, metrics = multi_similarity_loss(
+                    embeddings,
+                    signer_ids,
+                    is_forgery,
+                    alpha=ms_alpha,
+                    beta=ms_beta,
+                    base=ms_base,
+                    negative_pool=negative_pool,
+                    forgery_weight=forgery_weight,
+                )
+            else:
+                loss_value, metrics = triplet_loss(
+                    embeddings,
+                    signer_ids,
+                    is_forgery,
+                    margin=margin,
+                    mining=mining,
+                    negative_pool=negative_pool,
+                    forgery_weight=forgery_weight,
+                )
             if training:
-                loss.backward()
+                loss_value.backward()
                 torch.nn.utils.clip_grad_norm_(
                     (parameter for parameter in model.parameters() if parameter.requires_grad),
                     max_norm=5.0,
                 )
                 optimizer.step()
 
-        totals["loss"] += loss.detach().item()
-        # ``get`` keeps this robust when ``triplet_loss`` starts reporting a new metric.
+        totals["loss"] += loss_value.detach().item()
+        # ``get`` keeps this robust when the loss starts reporting a new metric.
         for name, value in metrics.items():
             totals[name] = totals.get(name, 0.0) + value.item()
         batch_count += 1
@@ -131,6 +154,67 @@ def _validation_eer(
     if genuine.size == 0 or skilled.size == 0:
         return None
     return float(eer_threshold(genuine, skilled)[1])
+
+
+def _script_of(records, image_root: Path) -> dict[str, str]:
+    """Return ``signer -> source dataset`` labels, or ``{}`` when paths are not under root."""
+    try:
+        labels = dataset_labels(records, image_root)
+    except ValueError:
+        return {}
+    return {record.signer_id: label for record, label in zip(records, labels)}
+
+
+def _validation_hard_random_eer(
+    model: SiameseSignatureModel,
+    validation_records,
+    strata,
+    *,
+    references: int,
+    already_preprocessed: bool,
+    device: torch.device,
+    batch_size: int,
+    workers: int,
+) -> float | None:
+    """Return the validation EER on *within-stratum* random impostors, or ``None``.
+
+    This is the metric the hard-random failure lives in: a different writer who matches the
+    reference in script, length and stroke. ``training.evaluate``'s random pool is
+    within-dataset (script) only; here it is tightened to the signer's stratum, so the
+    checkpoint is selected by the number that actually matters instead of skilled-forgery
+    EER. Returns ``None`` when the validation split cannot be enrolled, the strata are
+    unavailable, or a stratum has too few impostors to define an operating point.
+    """
+    embeddings = embed_records(
+        model,
+        validation_records,
+        already_preprocessed=already_preprocessed,
+        device=device,
+        batch_size=batch_size,
+        workers=workers,
+    )
+    try:
+        enrollment = enroll_and_build_queries(validation_records, references)
+    except ValueError:
+        return None
+    genuine_scores: list[float] = []
+    hard_random_scores: list[float] = []
+    for query in enrollment.queries:
+        reference_indices = enrollment.references[query.target_signer]
+        score = float((embeddings[reference_indices] @ embeddings[query.index]).mean())
+        if query.kind == "genuine":
+            genuine_scores.append(score)
+        elif query.kind == "random":
+            query_signer = validation_records[query.index].signer_id
+            # A random query is "hard" when it shares the reference signer's stratum
+            # (same script, length and stroke band) -- the confusable impostor.
+            if strata.get(query_signer, "\x00") == strata.get(query.target_signer, "\x01"):
+                hard_random_scores.append(score)
+    if len(genuine_scores) < 2 or len(hard_random_scores) < 2:
+        return None
+    return float(
+        eer_threshold(np.asarray(genuine_scores), np.asarray(hard_random_scores))[1]
+    )
 
 
 def _set_seed(seed: int, device: torch.device) -> None:
@@ -200,7 +284,7 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--select-metric",
-        choices=("eer", "loss"),
+        choices=("eer", "loss", "hard-random-eer"),
         default="eer",
         help=(
             "What the best checkpoint is chosen by. 'eer' (default) uses the signer-"
@@ -248,6 +332,80 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--loss",
+        choices=("triplet", "multi-similarity"),
+        default="triplet",
+        help=(
+            "'triplet' (default) mines the single hardest negative per anchor. "
+            "'multi-similarity' weights every candidate by its relative hardness, so all "
+            "the hard impostors a batch contains push on the embedding -- which is what "
+            "the hard-random (same script/length/pen) case needs."
+        ),
+    )
+    parser.add_argument("--ms-alpha", type=float, default=2.0, help="Multi-similarity positive temperature.")
+    parser.add_argument("--ms-beta", type=float, default=40.0, help="Multi-similarity negative temperature.")
+    parser.add_argument("--ms-base", type=float, default=0.5, help="Multi-similarity margin (lambda).")
+    parser.add_argument(
+        "--batch-stratify",
+        choices=("none", "script", "script+length"),
+        default="none",
+        help=(
+            "Draw a fraction of batches from a single signer stratum instead of sampling "
+            "signers across scripts. 'script' groups by script only; 'script+length' also "
+            "matches length and stroke band, so the batch's identity negatives are the hard "
+            "within-script impostors. 'none' (default) keeps uniform sampling."
+        ),
+    )
+    parser.add_argument(
+        "--homogeneous-batches",
+        type=float,
+        default=0.7,
+        help="Fraction of batches drawn from a single stratum when --batch-stratify is on (default 0.7).",
+    )
+    parser.add_argument(
+        "--stratum-bands",
+        type=int,
+        default=3,
+        help="Equal-frequency aspect/density bands per script for --batch-stratify script+length.",
+    )
+    parser.add_argument(
+        "--hard-batch-probability",
+        type=float,
+        default=0.5,
+        help="Fraction of batches built from mined hard negatives when mining is active.",
+    )
+    parser.add_argument(
+        "--mine-k",
+        type=int,
+        default=4,
+        help="Hard negatives mined per anchor (0 disables mining).",
+    )
+    parser.add_argument(
+        "--mine-every",
+        type=int,
+        default=1,
+        help="Refresh the mined hard pairs / positive order every N epochs (default 1).",
+    )
+    parser.add_argument(
+        "--positive-mining",
+        choices=("random", "hardest", "easy-positive"),
+        default="random",
+        help=(
+            "How a signer's K genuine positives are chosen. 'random' (default) draws "
+            "uniformly; 'hardest' picks the most spread samples (anchors the margin to real "
+            "intra-writer variability); 'easy-positive' picks the tightest cluster."
+        ),
+    )
+    parser.add_argument(
+        "--curriculum",
+        action="store_true",
+        help=(
+            "Phase 1 (warm-up) uses diverse, random batches; phase 2 (fine-tune) turns on "
+            "homogeneous stratified batches and hard-negative mining. Recommended with "
+            "--batch-stratify."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -265,6 +423,21 @@ def main() -> None:
         raise ValueError("forgery-loss-weight cannot be negative")
     if args.eval_references < 1:
         raise ValueError("eval-references must be at least 1")
+    if not 0.0 <= args.homogeneous_batches <= 1.0:
+        raise ValueError("homogeneous-batches must be in [0, 1]")
+    if not 0.0 <= args.hard_batch_probability <= 1.0:
+        raise ValueError("hard-batch-probability must be in [0, 1]")
+    if args.mine_k < 0:
+        raise ValueError("mine-k cannot be negative")
+    if args.mine_every < 1:
+        raise ValueError("mine-every must be at least 1")
+    if args.stratum_bands < 1:
+        raise ValueError("stratum-bands must be at least 1")
+    if args.batch_stratify != "none" and args.balance_datasets:
+        print(
+            "warning: --batch-stratify supersedes --balance-datasets: one spreads a batch "
+            "across scripts, the other concentrates it within a script, so they fight."
+        )
 
     device = _device_from_argument(args.device)
     _set_seed(args.seed, device)
@@ -297,6 +470,26 @@ def main() -> None:
             f"{sorted(per_dataset.items())}"
         )
 
+    # Optional script/length stratification for homogeneous batches and the hard-random
+    # selection metric. 'script' uses the script only; 'script+length' also bands length
+    # and stroke, which is what makes a batch's identity negatives hard.
+    need_strata = args.batch_stratify != "none" or args.select_metric == "hard-random-eer"
+    strata: dict[str, str] = {}
+    if need_strata:
+        script_of = _script_of(train_records + validation_records, image_root)
+        bands = 1 if args.batch_stratify == "script" else args.stratum_bands
+        strata = signer_strata(
+            train_records + validation_records,
+            script_of=script_of,
+            bands=bands,
+            already_preprocessed=args.already_preprocessed,
+            ink=args.ink,
+        )
+        print(
+            f"Strata: {len(set(strata.values()))} groups over {len(strata)} signers "
+            f"(bands={bands})"
+        )
+
     # Training-only augmentation: rotation, stroke width, ink contrast and blur. One config
     # for every record, because none of the four transforms is script-specific.
     if args.augment:
@@ -326,7 +519,12 @@ def main() -> None:
         forgeries_per_signer=args.forgeries_per_signer,
         seed=args.seed,
         signer_groups=signer_groups,
+        strata=strata,
+        homogeneous_probability=args.homogeneous_batches,
     )
+    # Positive mining is read by the sampler each epoch; the order itself is installed by
+    # ``_refresh_sampling`` below.
+    train_sampler.positive_mining = args.positive_mining
     validation_eligible_signers = {
         record.signer_id
         for record in validation_records
@@ -378,6 +576,36 @@ def main() -> None:
     best_selection_score = math.inf
     best_selection_metric = "validation_loss"
 
+    # Hard-negative mining and positive mining both need the current embeddings. They are
+    # refreshed every --mine-every epochs so the mined set tracks the model.
+    mining_active = args.mine_k > 0
+    refresh_needed = mining_active or args.positive_mining != "random"
+
+    def _refresh_sampling() -> None:
+        """Re-mine hard pairs and re-order positives from the current embeddings."""
+        embeddings = embedding_snapshot(
+            model,
+            train_records,
+            already_preprocessed=args.already_preprocessed,
+            device=device,
+            batch_size=64,
+            workers=args.workers,
+        )
+        if mining_active:
+            train_sampler.set_hard_pairs(
+                mine_hard_negatives(
+                    embeddings,
+                    train_records,
+                    k=args.mine_k,
+                    strata=strata or None,
+                    same_stratum_only=True,
+                )
+            )
+        if args.positive_mining != "random":
+            train_sampler.set_positive_order(
+                order_positives(embeddings, train_records, mode=args.positive_mining)
+            )
+
     phases: list[tuple[str, int, float, Literal["semi-hard", "batch-hard"]]] = [
         ("warmup", args.phase1_epochs, 1e-3, "semi-hard"),
         ("fine_tune", args.phase2_epochs, 1e-4, "batch-hard"),
@@ -392,6 +620,16 @@ def main() -> None:
         else:
             model.unfreeze_last_stages(count=2)
 
+        # Curriculum: warm-up stays diverse; fine-tune turns on homogeneous stratified
+        # batches and mined hard pairs, so the model first learns coarse script separation
+        # and only then is pushed on the hard within-script writers.
+        if args.curriculum and phase_name == "warmup":
+            train_sampler.homogeneous_probability = 0.0
+            train_sampler.hard_batch_probability = 0.0
+        else:
+            train_sampler.homogeneous_probability = args.homogeneous_batches
+            train_sampler.hard_batch_probability = args.hard_batch_probability
+
         optimizer = torch.optim.AdamW(
             (parameter for parameter in model.parameters() if parameter.requires_grad),
             lr=learning_rate,
@@ -402,6 +640,9 @@ def main() -> None:
             # Vary the augmentation draw per epoch; the per-sample seed makes it
             # reproducible for a fixed (--seed, epoch, index).
             train_dataset.set_epoch(global_epoch)
+            # Re-mine hard pairs / re-order positives from the current embeddings.
+            if refresh_needed and global_epoch % args.mine_every == 0:
+                _refresh_sampling()
             train_metrics = _run_epoch(
                 model,
                 train_loader,
@@ -411,6 +652,10 @@ def main() -> None:
                 optimizer=optimizer,
                 negative_pool=args.negative_pool,
                 forgery_weight=args.forgery_loss_weight,
+                loss_name=args.loss,
+                ms_alpha=args.ms_alpha,
+                ms_beta=args.ms_beta,
+                ms_base=args.ms_base,
             )
             # Validate with batch-hard in every phase: semi-hard and batch-hard
             # losses are not comparable, which would skew best-checkpoint selection.
@@ -422,6 +667,10 @@ def main() -> None:
                 margin=args.margin,
                 negative_pool=args.negative_pool,
                 forgery_weight=args.forgery_loss_weight,
+                loss_name=args.loss,
+                ms_alpha=args.ms_alpha,
+                ms_beta=args.ms_beta,
+                ms_base=args.ms_base,
             )
             global_epoch += 1
             record: dict[str, object] = {
@@ -456,6 +705,28 @@ def main() -> None:
                         "warning: validation EER is unavailable (a validation signer has "
                         f"at most {args.eval_references} genuine images); "
                         "selecting on the triplet loss instead. Lower --eval-references."
+                    )
+            elif args.select_metric == "hard-random-eer":
+                validation_eer = _validation_hard_random_eer(
+                    model,
+                    validation_records,
+                    strata,
+                    references=args.eval_references,
+                    already_preprocessed=args.already_preprocessed,
+                    device=device,
+                    batch_size=64,
+                    workers=args.workers,
+                )
+                if validation_eer is not None:
+                    record["validation_eer_hard_random"] = validation_eer
+                    selection_score = validation_eer
+                    selection_metric = "validation_eer_hard_random"
+                elif not eer_unavailable:
+                    eer_unavailable = True
+                    print(
+                        "warning: hard-random validation EER is unavailable (too few "
+                        "within-stratum impostors or enrollable signers); selecting on the "
+                        "triplet loss instead."
                     )
             print(json.dumps(record))
 

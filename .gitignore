@@ -17,6 +17,12 @@ Ultimate Test Signs Binarized/
 *streamlit*/
 *streamlit*
 *Streamlit*/
+# Kaggle notebooks are tracked (kaggle/*.ipynb); Kaggle API credentials stay ignored.
 *kaggle*/
+!kaggle/
+!kaggle/**
+# Kaggle API credentials must never be committed.
+kaggle.json
+.kaggle/
 ultimate_report_site.zip
 ultimate_report_site/
