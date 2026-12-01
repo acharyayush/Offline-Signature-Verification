@@ -39,12 +39,11 @@ cheque signature and one or more stored reference signatures.
 
 ```text
 Signature-Verification/
-├── MAIN_README.md        Full pipeline guide (all stages, dataset manifest, training)
 ├── README.md             This file: project overview + Stage 3 details
 ├── requirements.txt      PyTorch, torchvision, timm, OpenCV, scikit-learn, Albumentations
 ├── docs/
-│   ├── offline_signature_verification_architecture.md   Full system design & evaluation plan
-│   └── score_fusion.md              Handcrafted features + score-level fusion design
+│   ├── SETUP.md                     Install, prepare data, train, evaluate, Kaggle, the app
+│   └── DOCS.md                      Full architecture: pipeline, model, scoring, evaluation
 ├── scoring/
 │   ├── __init__.py
 │   ├── handcrafted_features.py      Ink mask, thinning, 8 geometric similarity features
@@ -66,8 +65,7 @@ Signature-Verification/
 │   ├── test_stage3_metric_learning.py   Focused tests for sampling and triplet mining
 │   ├── test_handcrafted_features.py     Tests for ink mask, thinning, and pair features
 │   └── test_score_fusion.py             Tests for fusion scoring and EER helpers
-├── sample_images/         Two sample signature JPEGs used by the demo
-└── preprocessed_outputs/  Example Stage 2.2 outputs (grayscale and repeated-RGB PNGs)
+└── sample_images/         Two sample signature JPEGs used by the preprocessing demo
 ```
 
 ### How it works, step by step
@@ -126,9 +124,9 @@ python -m training.train_siamese \
 - Evaluation must be **signer-disjoint** (never split by image), and thresholds must be
   chosen on validation data, never tuned on the test set.
 
-For the full design rationale, the manifest format, the training options, and the
-evaluation protocol, see [`MAIN_README.md`](./MAIN_README.md) and
-[`docs/offline_signature_verification_architecture.md`](./docs/offline_signature_verification_architecture.md).
+For the setup, data preparation, training and evaluation commands, see
+[`docs/SETUP.md`](./docs/SETUP.md); for the full architecture, the manifest format, the model,
+the scoring/fusion design and the evaluation protocol, see [`docs/DOCS.md`](./docs/DOCS.md).
 
 
 ## Stage 3: ConvNeXt-Tiny metric learning
@@ -257,7 +255,7 @@ and otherwise falls back to a pure-NumPy Zhang–Suen thinning implementation, s
 dependency (`opencv-contrib-python`, `scikit-image`) is required. Endpoints and junctions
 are counted from the **Rutovitz crossing number** of each skeleton pixel, so a closed loop
 and an ordinary diagonal stride are not miscounted as junctions. See
-[`docs/score_fusion.md`](./docs/score_fusion.md) for the full design.
+[`docs/DOCS.md`](./docs/DOCS.md) for the full design.
 
 ### Three fusion rules
 

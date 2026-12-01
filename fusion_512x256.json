@@ -1,0 +1,124 @@
+{
+  "version": 1,
+  "type": "weighted",
+  "features": [
+    "sim_zone_8x8",
+    "sim_zone_4x4",
+    "sim_zone_3x3",
+    "sim_orient_hist",
+    "sim_slant_std",
+    "h_proj",
+    "v_proj",
+    "x_slant_diff"
+  ],
+  "weights": {
+    "deep": 0.6000000000000001,
+    "hand": 0.3999999999999999
+  },
+  "coef": [],
+  "mean": [],
+  "scale": [],
+  "intercept": 0.0,
+  "dropped_features": [],
+  "threshold": 0.863223627995457,
+  "metadata": {
+    "fit_eer": 0.02692530534067178,
+    "grid": [
+      {
+        "deep_weight": 0.0,
+        "eer": 0.111445
+      },
+      {
+        "deep_weight": 0.05,
+        "eer": 0.089178
+      },
+      {
+        "deep_weight": 0.1,
+        "eer": 0.074783
+      },
+      {
+        "deep_weight": 0.15,
+        "eer": 0.062827
+      },
+      {
+        "deep_weight": 0.2,
+        "eer": 0.053216
+      },
+      {
+        "deep_weight": 0.25,
+        "eer": 0.045383
+      },
+      {
+        "deep_weight": 0.3,
+        "eer": 0.038146
+      },
+      {
+        "deep_weight": 0.35,
+        "eer": 0.033658
+      },
+      {
+        "deep_weight": 0.4,
+        "eer": 0.031409
+      },
+      {
+        "deep_weight": 0.45,
+        "eer": 0.02842
+      },
+      {
+        "deep_weight": 0.5,
+        "eer": 0.02842
+      },
+      {
+        "deep_weight": 0.55,
+        "eer": 0.028555
+      },
+      {
+        "deep_weight": 0.6,
+        "eer": 0.026925
+      },
+      {
+        "deep_weight": 0.65,
+        "eer": 0.027675
+      },
+      {
+        "deep_weight": 0.7,
+        "eer": 0.029169
+      },
+      {
+        "deep_weight": 0.75,
+        "eer": 0.029919
+      },
+      {
+        "deep_weight": 0.8,
+        "eer": 0.030744
+      },
+      {
+        "deep_weight": 0.85,
+        "eer": 0.032163
+      },
+      {
+        "deep_weight": 0.9,
+        "eer": 0.032963
+      },
+      {
+        "deep_weight": 0.95,
+        "eer": 0.034307
+      },
+      {
+        "deep_weight": 1.0,
+        "eer": 0.035752
+      }
+    ],
+    "already_preprocessed": true,
+    "references": 5,
+    "fusion_type": "weighted",
+    "cv_folds": 5,
+    "fit_unit": "query",
+    "signers": 74,
+    "fit_pairs": 505670,
+    "checkpoint": "/Users/aacs/Desktop/Sign Verification Main/Signature/Signature-Verification/data/grayscale_processed_512x256/best_model.pt",
+    "manifest": "/Users/aacs/Desktop/Sign Verification Main/Signature/Signature-Verification/data/grayscale_processed_512x256/manifest.csv",
+    "target_far": 0.03,
+    "out_of_fold_far": 0.02959927140255009
+  }
+}

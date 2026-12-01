@@ -1,0 +1,49 @@
+{
+  "threshold_from_validation": 0.9149940493187515,
+  "threshold_source": "validation_target_far",
+  "validation_eer_skilled": 0.08890152490487226,
+  "random_negative_scope": "within-dataset",
+  "test": {
+    "far_skilled_at_threshold": 0.036172161172161175,
+    "far_random_at_threshold": 0.015468506565768973,
+    "frr_at_threshold": 0.2149740548554485,
+    "eer_skilled": 0.08009375415787573,
+    "eer_random": 0.05946185417823986,
+    "genuine_queries": 1349,
+    "skilled_forgeries": 2184,
+    "random_pairs": 35944
+  },
+  "target_far": 0.03,
+  "validation_far_skilled_at_threshold": 0.02959927140255009,
+  "fusion": {
+    "config": "/Users/aacs/Desktop/Sign Verification Main/Signature/Signature-Verification/fusion_512x256.json",
+    "type": "weighted",
+    "features": [
+      "sim_zone_8x8",
+      "sim_zone_4x4",
+      "sim_zone_3x3",
+      "sim_orient_hist",
+      "sim_slant_std",
+      "h_proj",
+      "v_proj",
+      "x_slant_diff"
+    ],
+    "dropped_features": [],
+    "threshold_from_validation": 0.8587331373835804,
+    "threshold_used": 0.863223627995457,
+    "threshold_source": "fusion_config_out_of_fold",
+    "validation_eer_skilled": 0.09794291790472376,
+    "test": {
+      "far_skilled_at_threshold": 0.02152014652014652,
+      "far_random_at_threshold": 0.004173158246160694,
+      "frr_at_threshold": 0.2609340252038547,
+      "eer_skilled": 0.07640902771555107,
+      "eer_random": 0.0422707623439278,
+      "genuine_queries": 1349,
+      "skilled_forgeries": 2184,
+      "random_pairs": 35944
+    },
+    "target_far": 0.03,
+    "validation_far_skilled_at_threshold": 0.02959927140255009
+  }
+}

@@ -13,6 +13,7 @@ testing and ablations.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Literal
 
@@ -25,6 +26,60 @@ import numpy as np
 # cheaper canvas. Both are multiples of 32, so the fully-convolutional backbone needs no
 # architectural change either way.
 DEFAULT_TARGET_SIZE = (384, 192)
+
+# ConvNeXt's total stride: both canvas sides must be a multiple of it, so the
+# fully-convolutional backbone needs no architectural change between canvases.
+CANVAS_STRIDE = 32
+
+# Opt-in override for the canvas. A dataset and checkpoint produced at a different Stage
+# 2.2 canvas (for example the 512x256 artefacts) can be read and preprocessed without
+# editing the shipped default, which keeps every existing 384x192 artefact working.
+TARGET_SIZE_ENV_VAR = "SIGNATURE_TARGET_SIZE"
+
+
+def _parse_target_size(value: str) -> tuple[int, int]:
+    """Parse a ``WIDTHxHEIGHT`` string (``x``, ``*``, ``,`` or space separated).
+
+    Raises:
+        ValueError: If the value is not two positive integers that are both multiples
+            of :data:`CANVAS_STRIDE`.
+    """
+    normalized = value.strip().lower().replace("*", "x").replace(",", "x")
+    parts = [part for part in normalized.replace("x", " ").split() if part]
+    if len(parts) != 2:
+        raise ValueError(
+            f"{TARGET_SIZE_ENV_VAR} must look like WIDTHxHEIGHT, e.g. 512x256; got {value!r}"
+        )
+    try:
+        width, height = (int(part) for part in parts)
+    except ValueError as error:
+        raise ValueError(
+            f"{TARGET_SIZE_ENV_VAR} dimensions must be integers; got {value!r}"
+        ) from error
+    if width <= 0 or height <= 0:
+        raise ValueError(f"{TARGET_SIZE_ENV_VAR} dimensions must be positive; got {value!r}")
+    if width % CANVAS_STRIDE or height % CANVAS_STRIDE:
+        raise ValueError(
+            f"{TARGET_SIZE_ENV_VAR} sides must be multiples of {CANVAS_STRIDE} "
+            f"(ConvNeXt total stride); got {value!r}"
+        )
+    return (width, height)
+
+
+def resolved_target_size() -> tuple[int, int]:
+    """Return the active Stage 2.2 canvas as ``(width, height)``.
+
+    Defaults to :data:`DEFAULT_TARGET_SIZE`. The ``SIGNATURE_TARGET_SIZE`` environment
+    variable (``WIDTHxHEIGHT``) overrides it, which lets a dataset and checkpoint produced
+    at a different canvas -- e.g. the 512x256 artefacts -- be loaded and preprocessed
+    without editing the shipped default. Read at call time so tests and callers can set it
+    per run.
+
+    Raises:
+        ValueError: If the override is malformed (see :func:`_parse_target_size`).
+    """
+    override = os.environ.get(TARGET_SIZE_ENV_VAR)
+    return _parse_target_size(override) if override else DEFAULT_TARGET_SIZE
 
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
@@ -197,7 +252,7 @@ def crop_to_ink(
 
 def aspect_aware_resize(
     image: np.ndarray,
-    target_size: tuple[int, int] = DEFAULT_TARGET_SIZE,
+    target_size: tuple[int, int] | None = None,
     pad_value: int = 255,
 ) -> np.ndarray:
     """Scale ``image`` to fit inside ``target_size`` and pad it to the exact size.
@@ -208,7 +263,8 @@ def aspect_aware_resize(
 
     Args:
         image: ``H x W`` or ``H x W x C`` uint8 array.
-        target_size: ``(width, height)`` of the output canvas.
+        target_size: ``(width, height)`` of the output canvas. ``None`` (default) uses the
+            active canvas from :func:`resolved_target_size`.
         pad_value: Background value used for padding.
 
     Returns:
@@ -217,6 +273,8 @@ def aspect_aware_resize(
     if image is None or image.ndim not in (2, 3) or image.size == 0:
         raise ValueError("image must be a non-empty 2D or 3D array")
 
+    if target_size is None:
+        target_size = resolved_target_size()
     target_w, target_h = target_size
     h, w = image.shape[:2]
 
@@ -239,7 +297,7 @@ def aspect_aware_resize(
 
 def fit_to_canvas(
     image: np.ndarray,
-    target_size: tuple[int, int] = DEFAULT_TARGET_SIZE,
+    target_size: tuple[int, int] | None = None,
     *,
     margin: float = 0.05,
     pad_value: int = 255,
@@ -256,6 +314,10 @@ def fit_to_canvas(
     end with this step, so training and inference images are produced by the same path and
     cannot drift.
 
+    Args:
+        target_size: ``(width, height)`` of the output canvas. ``None`` (default) uses the
+            active canvas from :func:`resolved_target_size`.
+
     Raises:
         ValueError: If the image contains no ink.
     """
@@ -268,7 +330,7 @@ def fit_to_canvas(
 
 def preprocess_signature(
     image: np.ndarray,
-    target_size: tuple[int, int] = DEFAULT_TARGET_SIZE,
+    target_size: tuple[int, int] | None = None,
     ink: InkPolarity = "auto",
     margin: float = 0.05,
     blur_ksize: int = 0,
@@ -287,6 +349,10 @@ def preprocess_signature(
 
     The threshold is used only to locate the signature for cropping. The output
     remains grayscale, so stroke and pressure variations are preserved.
+
+    Args:
+        target_size: ``(width, height)`` of the output canvas. ``None`` (default) uses the
+            active canvas from :func:`resolved_target_size`.
 
     Returns:
         ``target_h x target_w`` uint8 grayscale image, dark ink on a pure-white background.
@@ -316,8 +382,9 @@ def load_preprocessed_image(
 
     This is the single image-loading path shared by the training dataset and the
     handcrafted feature extractor, so both always see identical pixels. When
-    ``already_preprocessed`` is true the file is expected to be a grayscale image at
-    :data:`DEFAULT_TARGET_SIZE`; otherwise Stage 2.2 preprocessing is applied.
+    ``already_preprocessed`` is true the file is expected to be a grayscale image at the
+    active canvas (:func:`resolved_target_size`); otherwise Stage 2.2 preprocessing is
+    applied at that canvas.
 
     Raises:
         FileNotFoundError: If the file cannot be read.
@@ -330,7 +397,8 @@ def load_preprocessed_image(
         raise FileNotFoundError(f"could not read signature image: {image_path}")
 
     if already_preprocessed:
-        expected_shape = (DEFAULT_TARGET_SIZE[1], DEFAULT_TARGET_SIZE[0])
+        width, height = resolved_target_size()
+        expected_shape = (height, width)
         if image.shape != expected_shape:
             raise ValueError(
                 f"preprocessed image {image_path} has shape {image.shape}; "

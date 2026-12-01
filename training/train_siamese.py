@@ -16,7 +16,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from preprocessing.augmentation import STRENGTHS, augmentation_config
-from preprocessing.signature_preprocessing import DEFAULT_TARGET_SIZE
+from preprocessing.signature_preprocessing import resolved_target_size
 from scoring.fusion import enroll_and_build_queries, score_queries
 from scoring.metrics import eer_threshold
 from training.stage3_metric_learning import (
@@ -479,7 +479,7 @@ def main() -> None:
                         "preprocessing": {
                             "already_preprocessed": args.already_preprocessed,
                             "ink": args.ink,
-                            "target_size": list(DEFAULT_TARGET_SIZE),
+                            "target_size": list(resolved_target_size()),
                             # Stage 2.2 default: true grayscale ink preserved, paper
                             # background forced to pure white.
                             "background_mode": "whiten",

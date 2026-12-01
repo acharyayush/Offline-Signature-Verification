@@ -12,9 +12,11 @@ These pin the two contracts the training pipeline now depends on:
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -31,8 +33,10 @@ from preprocessing.augmentation import (
 )
 from preprocessing.signature_preprocessing import (
     DEFAULT_TARGET_SIZE,
+    TARGET_SIZE_ENV_VAR,
     load_preprocessed_image,
     preprocess_signature,
+    resolved_target_size,
     to_model_input,
     whiten_background,
 )
@@ -362,3 +366,59 @@ class SignatureDatasetAugmentationTests(unittest.TestCase):
                 np.random.default_rng([5, 0, 0]),
             )
             np.testing.assert_allclose(dataset[0][0].numpy(), to_model_input(expected))
+
+
+class TargetSizeOverrideTests(unittest.TestCase):
+    """The Stage 2.2 canvas can be overridden so a 512x256 dataset/checkpoint is readable.
+
+    The shipped default stays 384x192. The ``SIGNATURE_TARGET_SIZE`` environment variable
+    opts into another canvas (the 512x256 artefacts produced by an earlier default), and the
+    loader validates against whichever canvas is active, so a genuine mismatch is still
+    rejected rather than silently accepted.
+    """
+
+    def test_default_canvas_reads_only_the_default_shape(self) -> None:
+        environment = {
+            key: value for key, value in os.environ.items() if key != TARGET_SIZE_ENV_VAR
+        }
+        with mock.patch.dict(os.environ, environment, clear=True):
+            self.assertEqual(resolved_target_size(), DEFAULT_TARGET_SIZE)
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "sig.png"
+                self.assertTrue(cv2.imwrite(str(path), _signature_image()))
+                image = load_preprocessed_image(path, already_preprocessed=True)
+                self.assertEqual(image.shape, (HEIGHT, WIDTH))
+
+    def test_env_override_selects_and_reads_the_512x256_canvas(self) -> None:
+        with mock.patch.dict(os.environ, {TARGET_SIZE_ENV_VAR: "512x256"}):
+            self.assertEqual(resolved_target_size(), (512, 256))
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "sig_512.png"
+                # A 512x256 canvas is stored as 256 rows x 512 columns.
+                self.assertTrue(
+                    cv2.imwrite(str(path), np.full((256, 512), 255, dtype=np.uint8))
+                )
+                image = load_preprocessed_image(path, already_preprocessed=True)
+                self.assertEqual(image.shape, (256, 512))
+
+    def test_env_override_still_rejects_the_wrong_canvas(self) -> None:
+        with mock.patch.dict(os.environ, {TARGET_SIZE_ENV_VAR: "512x256"}):
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "sig_small.png"
+                self.assertTrue(
+                    cv2.imwrite(str(path), np.full((HEIGHT, WIDTH), 255, dtype=np.uint8))
+                )
+                with self.assertRaisesRegex(ValueError, "expected"):
+                    load_preprocessed_image(path, already_preprocessed=True)
+
+    def test_preprocess_signature_honours_the_override(self) -> None:
+        with mock.patch.dict(os.environ, {TARGET_SIZE_ENV_VAR: "512x256"}):
+            processed = preprocess_signature(_signature_image())
+            self.assertEqual(processed.shape, (256, 512))
+
+    def test_malformed_override_is_rejected(self) -> None:
+        for bad in ("512", "512x256x64", "abc", "512x300"):
+            with mock.patch.dict(os.environ, {TARGET_SIZE_ENV_VAR: bad}):
+                with self.assertRaises(ValueError):
+                    resolved_target_size()
+
