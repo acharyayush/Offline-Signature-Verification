@@ -22,7 +22,12 @@ Ultimate Test Signs 512x256/
 *streamlit*/
 *streamlit*
 *Streamlit*/
+# Downloaded Kaggle *output* folders (e.g. an unzipped notebook result). The repo's own
+# kaggle/ directory holds the notebooks we maintain, so it is explicitly re-included --
+# without the negation every new notebook there is silently untracked.
 *kaggle*/
+!kaggle/
+!kaggle/**
 ultimate_report_site.zip
 ultimate_report_site/
 # Verified-label manifest + images for the medoid/label experiments (~220 MB of PNGs).
@@ -30,3 +35,4 @@ ultimate_report_site/
 data_2/
 # Packaged fusion-upload bundle (~100 MB). Rebuild it locally instead of committing.
 fusion-upload.zip
+

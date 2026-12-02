@@ -194,3 +194,34 @@ accepts at the deep threshold (`FAR_random = 0.0463`) and **249** at the fused t
 `all_refs_similar` and 107 `mixed`. At the fused operating point the top query signer
 accounts for 18.9% of the false accepts, so the failures are spread across many signers
 rather than concentrated in a few hubs.
+
+## 6. Train, refit, evaluate and plot (`train_refit_evaluate.ipynb`)
+
+`train_refit_evaluate.ipynb` is the end-to-end notebook: it trains Stage 3 (or reuses a
+checkpoint), **refits** the score-level fusion on validation, evaluates the test split **with and
+without fusion**, and plots the curves. Use it when you want the whole loop plus graphs in one run;
+use `evaluate_fusion.ipynb` when the checkpoint already exists and you only want the numbers.
+
+| Cell | What it does |
+| --- | --- |
+| 1-2 | clone the repo, install `timm opencv-python scikit-learn matplotlib`, check the GPU |
+| 3 | configure: `PROCESSED`, `CHECKPOINT_IN`, `REFERENCES`, `REFERENCE_SELECTION`, `TARGET_FAR`, training + fusion knobs |
+| 4 | verify the dataset, resolve the Stage 2.2 canvas from the checkpoint/data, export `SIGNATURE_TARGET_SIZE` |
+| 5 | optional: build the preprocessed dataset from a raw manifest |
+| 6 | **train** (`training.train_siamese`), every epoch tee'd to `run/train.log` |
+| 7 | **training curve**: loss and validation EER per epoch, best epoch and phase switch marked |
+| 8 | **refit fusion** (`training.fit_fusion`), one config per operating point |
+| 9 | **evaluate without fusion** (deep cosine baseline) |
+| 10-11 | **evaluate with fusion** + the deep-vs-fused table |
+| 12 | rebuild the score arrays (cached embeddings) so the plots cannot drift from the reports |
+| 13 | **graphs**: score distributions (genuine / skilled / random) and ROC curves |
+| 14 | **graphs**: FAR/FRR vs threshold, DET curves, and the deep-vs-fused EER bars |
+| 15-16 | per-dataset breakdown (`--group-depth 1`) + bar chart |
+| 17 | summary JSON, tarball, and re-run the repo tests |
+
+Set `CHECKPOINT_IN` to an attached `best_model.pt` to skip Cell 6 entirely (Cell 7 then prints
+"no training log" and skips the curve). `REFERENCE_SELECTION = "first"` reproduces the historical
+first-N enrolment for an ablation; the default is `medoid`, matching the CLIs.
+
+**Attach one Kaggle dataset** - the same preprocessed one described in section 2.
+
