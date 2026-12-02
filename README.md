@@ -177,6 +177,14 @@ used for training or validation. Include at least two distinct validation
 signers with two genuine images each, and enough training signers with the
 requested number of genuine images for each batch.
 
+The **corrected audit manifest** used for the public-dataset runs
+(`manifest_labels_corrected_v2.csv`) is also supported and is detected automatically from its
+header. There a forgery row leaves `signer_id` blank and names the imitated writer in
+`target_signer_id`, with `target_mapping_status` recording the evidence. A forgery is kept
+only when its mapping is `verified` and the target writer has a genuine sample in the same
+split; unverified, unknown and malformed mappings are excluded. The kept target is regrouped
+onto `signer_id`, so every consumer (training, evaluation, fusion) works unchanged.
+
 By default, images are read as Stage 2.1 outputs and passed through
 `preprocess_signature` using the same Stage 2.2 path as inference. Stage 2.2
 preserves the signature's true grayscale stroke intensity so pressure and ink flow

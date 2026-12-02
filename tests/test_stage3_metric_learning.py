@@ -14,6 +14,7 @@ from training.stage3_metric_learning import (
     SiameseSignatureModel,
     SignatureRecord,
     load_manifest,
+    read_split,
     triplet_loss,
 )
 
@@ -53,6 +54,116 @@ class ManifestTests(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "disjoint across train, val, and test"):
                 load_manifest(manifest)
+
+
+class CorrectedManifestTests(unittest.TestCase):
+    """The corrected audit manifest (``manifest_labels_corrected_v2``) must load.
+
+    In that schema a forgery row leaves ``signer_id`` blank and names the imitated writer in
+    ``target_signer_id``; it is eligible only when ``target_mapping_status`` is ``verified``
+    and the target has a genuine sample in the same split.
+    """
+
+    _FIELDS = [
+        "image_path",
+        "dataset",
+        "split",
+        "is_forgery",
+        "signer_id",
+        "target_signer_id",
+        "target_mapping_status",
+    ]
+
+    def _write(self, directory: str, rows: list[dict[str, str]]) -> Path:
+        manifest = Path(directory) / "manifest.csv"
+        with manifest.open("w", newline="", encoding="utf-8") as file:
+            writer = csv.DictWriter(file, fieldnames=self._FIELDS)
+            writer.writeheader()
+            writer.writerows(rows)
+        return manifest
+
+    def test_load_manifest_maps_verified_forgeries_onto_target(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = self._write(
+                directory,
+                [
+                    self._genuine("CEDAR/Genuine/1/a.png", "CEDAR", "train", "CEDAR-1"),
+                    self._genuine("CEDAR/Genuine/1/b.png", "CEDAR", "train", "CEDAR-1"),
+                    self._forgery(
+                        "CEDAR/Forgery/1/f.png", "CEDAR", "train", "CEDAR-1", "verified"
+                    ),
+                    self._genuine("CEDAR/Genuine/2/a.png", "CEDAR", "val", "CEDAR-2"),
+                    self._genuine("CEDAR/Genuine/2/b.png", "CEDAR", "val", "CEDAR-2"),
+                    self._forgery(
+                        "CEDAR/Forgery/2/f.png", "CEDAR", "val", "CEDAR-2", "verified"
+                    ),
+                ],
+            )
+            train, validation = load_manifest(manifest)
+            self.assertEqual(len(train), 3)
+            self.assertEqual(len(validation), 3)
+            forgery = next(record for record in train if record.is_forgery)
+            # The forgery is grouped under the imitated writer, not left blank.
+            self.assertEqual(forgery.signer_id, "CEDAR-1")
+            self.assertEqual(forgery.target_signer_id, "CEDAR-1")
+            self.assertEqual(forgery.dataset, "CEDAR")
+            self.assertEqual(forgery.split, "train")
+            self.assertEqual(forgery.target_mapping_status, "verified")
+
+    def test_unverified_forgery_is_excluded_from_read_split(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = self._write(
+                directory,
+                [
+                    self._genuine(
+                        "SigResize/Genuine/1/a.png", "SigResize", "test", "SigResize-1"
+                    ),
+                    self._forgery(
+                        "SigResize/Forgery/1/f.png",
+                        "SigResize",
+                        "test",
+                        "SigResize-1",
+                        "unverified",
+                    ),
+                    self._genuine(
+                        "SigResize/Genuine/2/a.png", "SigResize", "val", "SigResize-2"
+                    ),
+                    self._genuine(
+                        "SigResize/Genuine/2/b.png", "SigResize", "val", "SigResize-2"
+                    ),
+                ],
+            )
+            records = read_split(manifest, Path(directory), {"test"})
+            # The genuine test row is kept; the unverified forgery is dropped.
+            self.assertEqual(len(records), 1)
+            self.assertFalse(records[0].is_forgery)
+            self.assertEqual(records[0].signer_id, "SigResize-1")
+
+    @staticmethod
+    def _genuine(image_path: str, dataset: str, split: str, signer_id: str) -> dict[str, str]:
+        return {
+            "image_path": image_path,
+            "dataset": dataset,
+            "split": split,
+            "is_forgery": "false",
+            "signer_id": signer_id,
+            "target_signer_id": "",
+            "target_mapping_status": "",
+        }
+
+    @staticmethod
+    def _forgery(
+        image_path: str, dataset: str, split: str, target: str, status: str
+    ) -> dict[str, str]:
+        return {
+            "image_path": image_path,
+            "dataset": dataset,
+            "split": split,
+            "is_forgery": "true",
+            "signer_id": "",
+            "target_signer_id": target,
+            "target_mapping_status": status,
+        }
 
 
 class PKBatchSamplerTests(unittest.TestCase):

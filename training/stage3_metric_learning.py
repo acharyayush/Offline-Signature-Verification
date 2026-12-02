@@ -30,11 +30,24 @@ NegativePool = Literal["split", "union"]
 
 @dataclass(frozen=True)
 class SignatureRecord:
-    """One manifest example and the signer whose identity it represents."""
+    """One manifest example and the signer whose identity it represents.
+
+    ``signer_id`` is always the *effective* identity the record is grouped under. In the
+    simple ``image_path,signer_id,is_forgery,split`` schema a forgery already carries the
+    imitated signer id there. In the corrected audit schema (``manifest_labels_corrected_v2``)
+    the forgery's ``signer_id`` column is blank and the imitated writer lives in
+    ``target_signer_id``; the loader copies that target onto ``signer_id`` so every downstream
+    consumer keeps the same contract. The extra fields carry the audit provenance and default
+    to empty for the simple schema.
+    """
 
     image_path: Path
     signer_id: str
     is_forgery: bool
+    dataset: str = ""
+    split: str = ""
+    target_signer_id: str = ""
+    target_mapping_status: str = ""
 
 
 def _parse_bool(value: str, *, row_number: int) -> bool:
@@ -49,63 +62,173 @@ def _parse_bool(value: str, *, row_number: int) -> bool:
     )
 
 
+# The corrected audit manifest (``manifest_labels_corrected_v2.csv``) adds the columns
+# ``dataset``, ``target_signer_id`` and ``target_mapping_status``. A forgery row leaves its
+# ``signer_id`` blank and names the imitated writer in ``target_signer_id``; it is eligible
+# only when ``target_mapping_status`` is ``verified`` and that writer has a genuine sample in
+# the same split. The loader maps the target back onto ``SignatureRecord.signer_id`` so the
+# rest of the pipeline is unchanged. Detection is automatic, so one code path reads both the
+# simple and the corrected schema.
+CORRECTED_MANIFEST_COLUMNS = frozenset(
+    {"dataset", "target_signer_id", "target_mapping_status"}
+)
+
+
+def _looks_like_corrected_manifest(fieldnames: Sequence[str] | None) -> bool:
+    """Return True when the header carries the corrected forgery-mapping columns."""
+    return CORRECTED_MANIFEST_COLUMNS.issubset(set(fieldnames or ()))
+
+
+def _normalize_split(raw: str, *, row_number: int) -> str:
+    """Normalize a split label to ``train``, ``val`` or ``test``."""
+    split = (raw or "").strip().lower()
+    if split not in {"train", "val", "validation", "test"}:
+        raise ValueError(f"manifest row {row_number}: split must be train, val, or test")
+    return "val" if split == "validation" else split
+
+
+def _resolve_image_path(image_path: str, root: Path) -> Path:
+    """Resolve a possibly relative manifest image path against ``root``."""
+    path = Path(image_path).expanduser()
+    if not path.is_absolute():
+        path = root / path
+    return path.resolve()
+
+
+def _read_manifest_records(
+    manifest_path: str | Path,
+    image_root: str | Path | None = None,
+) -> dict[str, list[SignatureRecord]]:
+    """Parse a manifest into records grouped by split, for either supported schema.
+
+    Relative image paths resolve from ``image_root`` or, when omitted, the manifest's
+    folder. The simple schema is read as-is. For the corrected schema (see
+    :data:`CORRECTED_MANIFEST_COLUMNS`), forgeries without a verified in-split target are
+    dropped and kept forgeries are regrouped under the imitated target writer.
+
+    Raises:
+        ValueError: If required columns are missing or a row is malformed.
+    """
+    manifest = Path(manifest_path).expanduser().resolve()
+    root = Path(image_root).expanduser().resolve() if image_root else manifest.parent
+    required = {"image_path", "signer_id", "is_forgery", "split"}
+
+    with manifest.open(newline="", encoding="utf-8") as file:
+        reader = csv.DictReader(file)
+        fieldnames = reader.fieldnames or []
+        missing = required.difference(fieldnames)
+        if missing:
+            raise ValueError(
+                f"manifest is missing required columns: {', '.join(sorted(missing))}"
+            )
+        corrected = _looks_like_corrected_manifest(fieldnames)
+        rows = [(row_number, row) for row_number, row in enumerate(reader, start=2)]
+
+    by_split: dict[str, list[SignatureRecord]] = {"train": [], "val": [], "test": []}
+
+    if not corrected:
+        for row_number, row in rows:
+            image_path = (row.get("image_path") or "").strip()
+            signer_id = (row.get("signer_id") or "").strip()
+            if not image_path or not signer_id:
+                raise ValueError(
+                    f"manifest row {row_number}: image_path and signer_id cannot be empty"
+                )
+            split = _normalize_split(row.get("split") or "", row_number=row_number)
+            by_split[split].append(
+                SignatureRecord(
+                    image_path=_resolve_image_path(image_path, root),
+                    signer_id=signer_id,
+                    is_forgery=_parse_bool(
+                        row.get("is_forgery") or "", row_number=row_number
+                    ),
+                    dataset=(row.get("dataset") or "").strip(),
+                    split=split,
+                )
+            )
+        return by_split
+
+    # Corrected schema: a forgery may only target a writer with a genuine sample in the same
+    # split, so the eligible writers are collected before the forgeries are resolved.
+    genuine_by_split: dict[str, set[str]] = {"train": set(), "val": set(), "test": set()}
+    for row_number, row in rows:
+        split = _normalize_split(row.get("split") or "", row_number=row_number)
+        if not _parse_bool(row.get("is_forgery") or "", row_number=row_number):
+            signer_id = (row.get("signer_id") or "").strip()
+            if signer_id:
+                genuine_by_split[split].add(signer_id)
+
+    excluded = 0
+    for row_number, row in rows:
+        image_path = (row.get("image_path") or "").strip()
+        if not image_path:
+            raise ValueError(f"manifest row {row_number}: image_path cannot be empty")
+        split = _normalize_split(row.get("split") or "", row_number=row_number)
+        is_forgery = _parse_bool(row.get("is_forgery") or "", row_number=row_number)
+        signer_id = (row.get("signer_id") or "").strip()
+        target_signer_id = (row.get("target_signer_id") or "").strip()
+        mapping_status = (row.get("target_mapping_status") or "").strip().lower()
+
+        effective_signer_id = signer_id
+        if is_forgery:
+            eligible = (
+                mapping_status == "verified"
+                and not signer_id
+                and bool(target_signer_id)
+                and target_signer_id in genuine_by_split[split]
+            )
+            if not eligible:
+                excluded += 1
+                continue
+            effective_signer_id = target_signer_id
+        elif not signer_id:
+            raise ValueError(
+                f"manifest row {row_number}: genuine rows require a non-empty signer_id"
+            )
+
+        by_split[split].append(
+            SignatureRecord(
+                image_path=_resolve_image_path(image_path, root),
+                signer_id=effective_signer_id,
+                is_forgery=is_forgery,
+                dataset=(row.get("dataset") or "").strip(),
+                split=split,
+                target_signer_id=target_signer_id if is_forgery else "",
+                target_mapping_status=mapping_status if is_forgery else "",
+            )
+        )
+
+    if excluded:
+        kept = sum(len(records) for records in by_split.values())
+        print(
+            f"corrected manifest: kept {kept} row(s) and excluded {excluded} forgery "
+            "row(s) without a verified, in-split target mapping"
+        )
+    return by_split
+
+
 def load_manifest(
     manifest_path: str | Path,
     image_root: str | Path | None = None,
 ) -> tuple[list[SignatureRecord], list[SignatureRecord]]:
     """Load train/validation rows from a signer-disjoint CSV manifest.
 
-    Required columns: ``image_path,signer_id,is_forgery,split``. Relative image
-    paths are resolved from ``image_root`` or the manifest's directory. Forgeries
-    must use the ID of the signer they imitate.
+    Both the simple ``image_path,signer_id,is_forgery,split`` schema and the corrected audit
+    schema are read (see :func:`_read_manifest_records`). A forgery must identify the signer
+    it imitates: directly via ``signer_id`` in the simple schema, or via a *verified*
+    ``target_signer_id`` in the corrected schema. Relative image paths resolve from
+    ``image_root`` or the manifest's directory. Test rows are checked for split leakage but
+    are not returned.
     """
-    manifest = Path(manifest_path).expanduser().resolve()
-    # Relative paths are rooted at image_root when provided, otherwise beside the CSV.
-    root = Path(image_root).expanduser().resolve() if image_root else manifest.parent
-    required = {"image_path", "signer_id", "is_forgery", "split"}
-    train: list[SignatureRecord] = []
-    validation: list[SignatureRecord] = []
-    test_signers: set[str] = set()
-
-    with manifest.open(newline="", encoding="utf-8") as file:
-        reader = csv.DictReader(file)
-        missing = required.difference(reader.fieldnames or [])
-        if missing:
-            raise ValueError(f"manifest is missing required columns: {', '.join(sorted(missing))}")
-
-        for row_number, row in enumerate(reader, start=2):
-            image_path = row["image_path"].strip()
-            signer_id = row["signer_id"].strip()
-            split = row["split"].strip().lower()
-            if not image_path or not signer_id:
-                raise ValueError(
-                    f"manifest row {row_number}: image_path and signer_id cannot be empty"
-                )
-            if split not in {"train", "val", "validation", "test"}:
-                raise ValueError(
-                    f"manifest row {row_number}: split must be train, val, or test"
-                )
-
-            path = Path(image_path).expanduser()
-            if not path.is_absolute():
-                path = root / path
-            record = SignatureRecord(
-                image_path=path.resolve(),
-                signer_id=signer_id,
-                is_forgery=_parse_bool(row["is_forgery"], row_number=row_number),
-            )
-            if split == "train":
-                train.append(record)
-            elif split in {"val", "validation"}:
-                validation.append(record)
-            else:
-                test_signers.add(signer_id)
-
+    by_split = _read_manifest_records(manifest_path, image_root)
+    train = by_split["train"]
+    validation = by_split["val"]
     if not train or not validation:
         raise ValueError("manifest must contain at least one train row and one val row")
 
     train_signers = {record.signer_id for record in train}
     validation_signers = {record.signer_id for record in validation}
+    test_signers = {record.signer_id for record in by_split["test"]}
     # Keep every signer confined to one split so validation does not leak identities.
     overlap = (train_signers & validation_signers) | (train_signers & test_signers) | (
         validation_signers & test_signers
@@ -123,36 +246,34 @@ def read_split(
 ) -> list[SignatureRecord]:
     """Read manifest rows whose ``split`` column is in ``splits``.
 
-    :func:`load_manifest` returns only the train and validation rows it needs for
-    training. Evaluation and fusion fitting also need the test rows, so this helper
-    reads an arbitrary split selection. It is the single split reader used by
-    ``training.evaluate`` and ``training.fit_fusion``, which keeps both scripts
-    scoring exactly the same records.
+    :func:`load_manifest` returns only the train and validation rows it needs for training.
+    Evaluation and fusion fitting also need the test rows, so this helper reads an arbitrary
+    split selection. It is the single split reader used by ``training.evaluate`` and
+    ``training.fit_fusion``, which keeps both scripts scoring exactly the same records. Both
+    the simple and the corrected audit schema are supported, with the same forgery-eligibility
+    rules as :func:`load_manifest`.
 
     Args:
-        manifest: CSV manifest with ``image_path,signer_id,is_forgery,split``.
+        manifest: CSV manifest with ``image_path,signer_id,is_forgery,split`` (plus the
+            corrected audit columns when present).
         root: Directory used to resolve relative image paths.
-        splits: Lower-case split names to keep, e.g. ``{"val", "validation"}``.
+        splits: Split names to keep, e.g. ``{"val", "validation"}``; ``validation`` is
+            treated as ``val``.
 
     Raises:
         ValueError: If no row matches ``splits``.
     """
-    manifest_path = Path(manifest).expanduser().resolve()
-    image_root = Path(root).expanduser().resolve()
-    wanted = {name.strip().lower() for name in splits}
-    records: list[SignatureRecord] = []
-    with manifest_path.open(newline="", encoding="utf-8") as file:
-        for row in csv.DictReader(file):
-            if row["split"].strip().lower() not in wanted:
-                continue
-            path = Path(row["image_path"].strip()).expanduser()
-            records.append(
-                SignatureRecord(
-                    image_path=(path if path.is_absolute() else image_root / path).resolve(),
-                    signer_id=row["signer_id"].strip(),
-                    is_forgery=row["is_forgery"].strip().lower() in {"1", "true", "yes"},
-                )
-            )
+    by_split = _read_manifest_records(manifest, root)
+    wanted = {
+        "val" if name.strip().lower() == "validation" else name.strip().lower()
+        for name in splits
+    }
+    records = [
+        record
+        for name, split_records in by_split.items()
+        if name in wanted
+        for record in split_records
+    ]
     if not records:
         raise ValueError(f"no manifest rows for splits {sorted(wanted)}")
     return records
