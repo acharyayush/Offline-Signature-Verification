@@ -35,7 +35,10 @@ to assemble the *same* set from an already-preprocessed dataset instead of the r
 The selection, folder layout and random-negative scope are identical to the raw build, but
 the PNGs are copied as-is (no re-preprocessing), so the set matches the canvas the model was
 trained on. Pass an explicit ``--output`` in that mode (the raw build would otherwise
-overwrite ``Ultimate Test Signs/``).
+overwrite ``Ultimate Test Signs/``). Use ``--manifest-name`` when the manifest file is not
+called ``manifest.csv`` -- for example ``manifest_labels_corrected_v2.csv``, the corrected
+audit manifest, whose unverified forgeries are excluded and whose writers without enough
+verified forgeries (SigResize) are skipped.
 
 Usage:
     python scripts/build_ultimate_test_signs.py
@@ -55,6 +58,7 @@ from pathlib import Path
 import cv2
 
 from preprocessing.signature_preprocessing import preprocess_signature
+from training.stage3_metric_learning import read_split
 
 REPO = Path(__file__).resolve().parent.parent
 DATA = REPO / "data"
@@ -96,33 +100,47 @@ def dataset_of(signer_id: str) -> str:
     return "bhsig260" if prefix in {"bhsig_bn", "bhsig_hi"} else prefix
 
 
-def load_processed_pool(root: Path) -> dict[str, dict]:
+def dataset_label(record) -> str:
+    """Return the canonical dataset label for a processed-schema record.
+
+    The corrected audit manifest carries an explicit ``dataset`` column, which is used
+    directly. The simple processed manifest has no such column, so the label is recovered
+    from the ``signer_id`` layout via :func:`dataset_of`. Both results are lower-cased to
+    match :data:`DATASETS`.
+    """
+    if record.dataset.strip():
+        return record.dataset.strip().lower()
+    return dataset_of(record.signer_id)
+
+
+def load_processed_pool(root: Path, manifest_name: str = "manifest.csv") -> dict[str, dict]:
     """Map each test signer of an already-preprocessed dataset to its dataset and file paths.
 
-    ``root`` is a directory holding ``manifest.csv`` and the Stage 2.2 PNGs it points to --
-    the layout :mod:`preprocessing.preprocess_dataset` writes, e.g.
-    ``data/grayscale_processed_512x256/``. Only rows whose ``split`` is ``test`` and whose
-    dataset is one of :data:`DATASETS` are kept, so the set stays disjoint from training and
-    validation and mirrors the raw builder's dataset coverage.
+    ``root`` is a directory holding ``manifest_name`` (``manifest.csv`` by default) and the
+    Stage 2.2 PNGs it points to -- the layout :mod:`preprocessing.preprocess_dataset`
+    writes, e.g. ``data/grayscale_processed_512x256/``. A corrected audit manifest such as
+    ``manifest_labels_corrected_v2.csv`` is read through the shared, schema-aware
+    :func:`training.stage3_metric_learning.read_split`, so a forgery's blank ``signer_id`` is
+    resolved to its verified ``target_signer_id`` and unverified forgeries are excluded.
+    Only rows whose ``split`` is ``test`` and whose dataset is one of :data:`DATASETS` are
+    kept, so the set stays disjoint from training and validation and mirrors the raw
+    builder's dataset coverage.
     """
     root = root.expanduser().resolve()
-    manifest = root / "manifest.csv"
+    manifest = root / manifest_name
     if not manifest.is_file():
         raise SystemExit(f"processed manifest not found: {manifest}")
     pool: dict[str, dict] = {}
-    with manifest.open(newline="", encoding="utf-8") as handle:
-        for row in csv.DictReader(handle):
-            if row["split"].strip().lower() != "test":
-                continue
-            dataset = dataset_of(row["signer_id"].strip())
-            if dataset not in DATASETS:
-                continue
-            entry = pool.setdefault(
-                row["signer_id"].strip(),
-                {"dataset": dataset, "genuine": [], "forged": []},
-            )
-            bucket = "forged" if row["is_forgery"].strip().lower() == "true" else "genuine"
-            entry[bucket].append(root / row["image_path"].strip())
+    for record in read_split(manifest, root, {"test"}):
+        dataset = dataset_label(record)
+        if dataset not in DATASETS:
+            continue
+        entry = pool.setdefault(
+            record.signer_id,
+            {"dataset": dataset, "genuine": [], "forged": []},
+        )
+        bucket = "forged" if record.is_forgery else "genuine"
+        entry[bucket].append(record.image_path)
     for entry in pool.values():
         entry["genuine"].sort()
         entry["forged"].sort()
@@ -158,6 +176,22 @@ def select_signers(pool: dict[str, dict], num: int, rng: random.Random) -> list[
         selected = [s for s in selected if s not in drop]
         overflow -= len(drop)
     return sorted(selected)
+
+
+def _filter_eligible(pool: dict[str, dict], per_class: int) -> tuple[dict[str, dict], int]:
+    """Keep signers with at least ``per_class`` genuine and ``per_class`` forged images.
+
+    A signer without enough skilled forgeries -- for example the SigResize writers, whose
+    forgeries are unverified and dropped by the corrected manifest -- cannot fill a ``Forged``
+    folder, so it is removed before selection. Returns the filtered pool and the number of
+    signers that were skipped.
+    """
+    kept = {
+        signer: entry
+        for signer, entry in pool.items()
+        if len(entry["genuine"]) >= per_class and len(entry["forged"]) >= per_class
+    }
+    return kept, len(pool) - len(kept)
 
 
 def preprocess_files(
@@ -238,6 +272,12 @@ def build(
     rng = random.Random(SEED)
     if pool is None:
         pool = load_test_pool()
+    pool, skipped = _filter_eligible(pool, per_class)
+    if skipped:
+        print(
+            f"Skipped {skipped} signer(s) with fewer than {per_class} genuine and "
+            f"{per_class} skilled-forgery images (e.g. datasets without verified forgeries)"
+        )
     selected = select_signers(pool, num, rng)
 
     def place(paths: list[Path], dest: Path, count: int) -> list[Path]:
@@ -330,6 +370,14 @@ def main() -> None:
             "explicit --output so the default set is not overwritten."
         ),
     )
+    parser.add_argument(
+        "--manifest-name",
+        default="manifest.csv",
+        help=(
+            "Manifest file name inside --from-processed ROOT. Defaults to manifest.csv; use "
+            "manifest_labels_corrected_v2.csv for the corrected audit dataset."
+        ),
+    )
     args = parser.parse_args()
     if args.from_processed is not None:
         if args.binarize:
@@ -339,7 +387,7 @@ def main() -> None:
                 "--from-processed needs an explicit --output; the default would overwrite "
                 f"{DEFAULT_OUT}"
             )
-        pool = load_processed_pool(args.from_processed)
+        pool = load_processed_pool(args.from_processed, args.manifest_name)
         build(args.num_signers, args.per_class, args.output, pool=pool, copy=True)
         return
     build(args.num_signers, args.per_class, args.output, binarize=args.binarize)
