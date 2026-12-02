@@ -87,10 +87,14 @@ Signature-Verification/
 3. **Score (stage 4).** At inference, the cheque signature and the stored references are
    embedded and compared by cosine similarity. `SiameseSignatureModel.compare` returns
    these pairwise similarities. Multiple references are aggregated (for example, averaged).
-4. **Evaluate.** `python -m training.evaluate` enrolls the first N genuine signatures of
-   each signer as references and reports FAR, FRR, and EER separately for genuine
-   queries, random forgeries, and skilled forgeries. The threshold is chosen at the EER
-   on the validation signers and applied unchanged to the test signers.
+4. **Evaluate.** `python -m training.evaluate` enrolls `N` genuine signatures of each
+   signer as references (`--references`). Which ones are chosen is set by
+   `--reference-selection` (default `medoid`; also `first` and `quality`): `medoid`
+   enrolls the most representative genuine image and then greedily adds the images that
+   best cover the rest of the signer's genuine distribution, rather than taking the
+   leading manifest rows. It reports FAR, FRR, and EER separately for genuine queries,
+   random forgeries, and skilled forgeries. The threshold is chosen at the EER on the
+   validation signers and applied unchanged to the test signers.
 
 
 ### Quick start

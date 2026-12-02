@@ -18,15 +18,21 @@ from __future__ import annotations
 
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
+from training import evaluate_per_dataset
 from training.evaluate_per_dataset import (
     _fused_threshold,
     _missing_query_kinds,
     _slice_scores,
 )
-from scoring.fusion import FusionConfig
+from scoring.fusion import (
+    FusionConfig,
+    enroll_and_build_queries,
+    score_queries,
+)
 from training.stage3_metric_learning import SignatureRecord
 
 
@@ -101,6 +107,75 @@ class SliceScoresTests(unittest.TestCase):
         self.assertEqual(scores["deep_genuine"].size, 4)  # 2 signers * (4 - 2 refs)
         self.assertEqual(scores["deep_skilled"].size, 4)  # 2 signers * 2 forgeries
         self.assertEqual(scores["deep_random"].size, 4)  # each signer vs the other's 2
+
+
+class ReferenceSelectionTests(unittest.TestCase):
+    """``_slice_scores`` must enrol a slice exactly like ``training.evaluate`` does.
+
+    ``enroll_and_build_queries`` indexes ``embeddings`` like the ``records`` it is given,
+    and ``_slice_scores`` builds ``subset_records`` before calling it. The embedding matrix
+    therefore has to be sliced the same way. Before the fix the *full* matrix was forwarded,
+    so ``medoid``/``quality`` indexed the wrong rows and the per-dataset blocks were enrolled
+    differently from the pooled report beside them.
+    """
+
+    # signer_a genuines 1-3 + forgeries 4-5, signer_b genuines 7-9 + forgeries 10-11
+    # (each signer keeps three genuine images, two more than the two enrolled references).
+    _SUBSET = np.array([1, 2, 3, 4, 5, 7, 8, 9, 10, 11])
+
+    def test_forwards_the_mode_and_slices_embeddings_to_the_subset(self) -> None:
+        records, embeddings = _slice(genuine_per_signer=4, forgery_per_signer=2)
+        keys = ["toy"] * len(records)
+        captured: dict[str, object] = {}
+        real_enroll = evaluate_per_dataset.enroll_and_build_queries
+
+        def spy(records_arg, references_arg, **kwargs):
+            captured["n_records"] = len(records_arg)
+            captured["embeddings"] = kwargs.get("embeddings")
+            captured["mode"] = kwargs.get("reference_selection")
+            return real_enroll(records_arg, references_arg, **kwargs)
+
+        with mock.patch.object(evaluate_per_dataset, "enroll_and_build_queries", spy):
+            _slice_scores(
+                records, embeddings, [], keys, self._SUBSET,
+                2, None, None, None, "medoid",
+            )
+
+        self.assertEqual(captured["n_records"], len(self._SUBSET))
+        self.assertEqual(captured["mode"], "medoid")
+        np.testing.assert_allclose(captured["embeddings"], embeddings[self._SUBSET])
+
+    def test_medoid_slice_matches_a_direct_enrolment_of_the_subset(self) -> None:
+        records, embeddings = _slice(genuine_per_signer=4, forgery_per_signer=2)
+        keys = ["toy"] * len(records)
+        subset_records = [records[int(index)] for index in self._SUBSET]
+        subset_embeddings = embeddings[self._SUBSET]
+
+        expected = score_queries(
+            subset_embeddings,
+            [],
+            enroll_and_build_queries(
+                subset_records, 2, reference_selection="medoid",
+                embeddings=subset_embeddings,
+            ),
+            None,
+        )
+        actual = _slice_scores(
+            records, embeddings, [], keys, self._SUBSET, 2, None, None, None, "medoid",
+        )
+        for kind in ("genuine", "skilled", "random"):
+            np.testing.assert_allclose(actual[f"deep_{kind}"], expected[f"deep_{kind}"])
+
+    def test_default_mode_is_first_for_backward_compatibility(self) -> None:
+        records, embeddings = _slice(genuine_per_signer=4, forgery_per_signer=2)
+        keys = ["toy"] * len(records)
+        # Omitting the mode argument must keep the historical first-N enrolment.
+        default = _slice_scores(records, embeddings, [], keys, np.arange(len(records)), 2, None, None, None)
+        explicit = _slice_scores(
+            records, embeddings, [], keys, np.arange(len(records)), 2, None, None, None, "first",
+        )
+        for kind in ("genuine", "skilled", "random"):
+            np.testing.assert_allclose(default[f"deep_{kind}"], explicit[f"deep_{kind}"])
 
 
 class FusedThresholdTests(unittest.TestCase):

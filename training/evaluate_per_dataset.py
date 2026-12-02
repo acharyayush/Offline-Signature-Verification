@@ -26,6 +26,10 @@ signers *of that dataset*, i.e. within-script impostors. That is the harder and 
 meaningful random-forgery number. The pooled run mixes in cross-script pairs, which are
 almost trivially separable and make random FAR look artificially good.
 
+References are chosen the same way as :mod:`training.evaluate` (``--reference-selection``,
+default ``medoid``), so every slice is enrolled with the identical protocol as the pooled
+report it accompanies.
+
 A slice is only scoreable when it holds all three query kinds -- the signer's remaining
 genuine signatures, forgeries of that signer, and genuine signatures of other signers --
 so the grouping must never pull a dataset's genuine and forgery images apart. A slice
@@ -61,6 +65,7 @@ from scoring.fusion import (
 )
 from scoring.handcrafted_features import describe_records
 from scoring.metrics import eer_threshold, threshold_at_far
+from scoring.reference_selection import MODES
 from training.evaluate import _metrics
 from training.stage3_metric_learning import (
     SiameseSignatureModel,
@@ -116,8 +121,12 @@ def _slice_scores(
     scorer: FusionScorer | None,
     max_random_queries: int | None,
     hand_normalizer: HandNormalizer | None,
+    reference_selection: str = "first",
 ) -> dict[str, np.ndarray]:
     """Run the shared verification protocol on one slice of the records.
+
+    ``reference_selection`` mirrors :mod:`training.evaluate`, so a per-dataset block is
+    enrolled the same way as the pooled report it sits beside.
 
     Raises:
         ValueError: If the slice cannot produce all three query kinds. A per-dataset
@@ -130,8 +139,14 @@ def _slice_scores(
             (``Genuine`` / ``Forged``) and ``--group-depth`` splits them apart.
     """
     subset_records = [records[int(index)] for index in indices]
+    # ``embeddings`` is indexed like ``records``, so it must be sliced the same way to
+    # stay aligned with ``subset_records`` (medoid selection indexes it per signer).
     enrollment = enroll_and_build_queries(
-        subset_records, references, max_random_queries=max_random_queries
+        subset_records,
+        references,
+        max_random_queries=max_random_queries,
+        reference_selection=reference_selection,
+        embeddings=embeddings[indices],
     )
     subset_descriptors = (
         [descriptors[int(index)] for index in indices] if descriptors else []
@@ -169,6 +184,7 @@ def _collect(
     scorer: FusionScorer | None,
     max_random_queries: int | None,
     hand_normalizer: HandNormalizer | None = None,
+    reference_selection: str = "first",
 ) -> tuple[
     dict[str, np.ndarray],
     dict[str, dict[str, np.ndarray]],
@@ -186,6 +202,7 @@ def _collect(
         scorer,
         max_random_queries,
         hand_normalizer,
+        reference_selection,
     )
 
     signers: dict[str, set[str]] = defaultdict(set)
@@ -200,7 +217,7 @@ def _collect(
         try:
             per_dataset[key] = _slice_scores(
                 records, embeddings, descriptors, keys, indices, references, scorer,
-                max_random_queries, hand_normalizer,
+                max_random_queries, hand_normalizer, reference_selection,
             )
         except ValueError as error:
             # Too few signers or too few genuine images per signer in this slice.
@@ -215,6 +232,12 @@ def main() -> None:
     parser.add_argument("--image-root", type=Path)
     parser.add_argument("--already-preprocessed", action="store_true")
     parser.add_argument("--references", type=int, default=5)
+    parser.add_argument(
+        "--reference-selection",
+        choices=MODES,
+        default="medoid",
+        help="How genuine references are chosen (default: medoid).",
+    )
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--workers", type=int, default=0)
@@ -265,6 +288,16 @@ def main() -> None:
         )
         if hand_normalizer is not None:
             print(f"per-dataset handcrafted standardisation: {sorted(hand_normalizer.mean)}")
+        # The stored threshold is calibrated in the query space produced by the fitted
+        # reference protocol, so a mismatch silently applies it to different queries.
+        # Mirrors the same guard in training.evaluate.
+        fitted_selection = config.metadata.get("reference_selection")
+        if fitted_selection is not None and fitted_selection != args.reference_selection:
+            print(
+                f"warning: the fusion config was fitted with --reference-selection "
+                f"{fitted_selection} but evaluation uses {args.reference_selection}; the "
+                "stored threshold is calibrated for the fitted protocol and will not transfer"
+            )
 
     collected: dict[str, tuple] = {}
     for name, wanted in (("val", {"val", "validation"}), ("test", {"test"})):
@@ -288,6 +321,7 @@ def main() -> None:
         collected[name] = _collect(
             records, embeddings, descriptors, keys,
             args.references, scorer, args.max_random_queries, hand_normalizer,
+            args.reference_selection,
         )
 
     # One operating point from the pooled validation split, derived the same way
@@ -337,6 +371,7 @@ def main() -> None:
         "threshold_source": threshold_source,
         "validation_eer_skilled": validation_eer,
         "references": args.references,
+        "reference_selection": args.reference_selection,
         "group_depth": args.group_depth,
         "datasets": {},
     }

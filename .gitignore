@@ -25,3 +25,8 @@ Ultimate Test Signs 512x256/
 *kaggle*/
 ultimate_report_site.zip
 ultimate_report_site/
+# Verified-label manifest + images for the medoid/label experiments (~220 MB of PNGs).
+# Rebuild/regenerate from the raw corpora; never commit the pixels.
+data_2/
+# Packaged fusion-upload bundle (~100 MB). Rebuild it locally instead of committing.
+fusion-upload.zip
