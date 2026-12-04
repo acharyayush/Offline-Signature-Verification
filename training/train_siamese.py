@@ -19,7 +19,6 @@ from preprocessing.augmentation import STRENGTHS, augmentation_config
 from preprocessing.signature_preprocessing import resolved_target_size
 from scoring.fusion import enroll_and_build_queries, score_queries
 from scoring.metrics import eer_threshold
-from scoring.reference_selection import MODES
 from training.stage3_metric_learning import (
     NegativePool,
     PKBatchSampler,
@@ -103,7 +102,6 @@ def _validation_eer(
     device: torch.device,
     batch_size: int,
     workers: int,
-    reference_selection: str = "first",
 ) -> float | None:
     """Return the signer-disjoint validation EER on skilled forgeries, or ``None``.
 
@@ -111,9 +109,6 @@ def _validation_eer(
     the triplet-loss scale from deciding the run. It reuses the shared protocol
     (``embed_records`` + ``enroll_and_build_queries`` + ``score_queries``), so the number
     logged here is computed exactly like the number in ``training.evaluate``.
-
-    ``reference_selection`` mirrors ``training.evaluate`` (``medoid`` by default), so the
-    checkpoint is chosen under the same enrolment protocol it will be evaluated with.
 
     Returns ``None`` when the validation split cannot be enrolled (too few genuine images
     per signer), so the caller can fall back to the loss.
@@ -127,14 +122,7 @@ def _validation_eer(
         workers=workers,
     )
     try:
-        enrollment = enroll_and_build_queries(
-            validation_records,
-            references,
-            reference_selection=reference_selection,
-            embeddings=embeddings,
-            already_preprocessed=already_preprocessed,
-            ink=ink,
-        )
+        enrollment = enroll_and_build_queries(validation_records, references)
     except ValueError:
         return None
     scores = score_queries(embeddings, [], enrollment, None)
@@ -226,12 +214,6 @@ def _parse_args() -> argparse.Namespace:
         type=int,
         default=2,
         help="Enrolled references per signer when computing the validation EER.",
-    )
-    parser.add_argument(
-        "--reference-selection",
-        choices=MODES,
-        default="medoid",
-        help="How genuine references are chosen for the validation EER (default: medoid).",
     )
     parser.add_argument(
         "--balance-datasets",
@@ -461,7 +443,6 @@ def main() -> None:
                     device=device,
                     batch_size=64,
                     workers=args.workers,
-                    reference_selection=args.reference_selection,
                 )
                 if validation_eer is not None:
                     record["validation_eer_skilled"] = validation_eer
@@ -495,8 +476,6 @@ def main() -> None:
                         "seed": args.seed,
                         "negative_pool": args.negative_pool,
                         "forgery_loss_weight": args.forgery_loss_weight,
-                        "eval_references": args.eval_references,
-                        "reference_selection": args.reference_selection,
                         "preprocessing": {
                             "already_preprocessed": args.already_preprocessed,
                             "ink": args.ink,

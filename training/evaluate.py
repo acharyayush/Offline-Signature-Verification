@@ -1,8 +1,7 @@
 """Evaluate a trained checkpoint with FAR / FRR / EER on signer-disjoint splits.
 
-Protocol (per signer): ``--references`` genuine signatures are enrolled as references
-(``--reference-selection`` defaults to medoid). A query's score is its mean cosine
-similarity to those references.
+Protocol (per signer): the first ``--references`` genuine signatures are enrolled as
+references. A query's score is its mean cosine similarity to those references.
   * positives:        the signer's remaining genuine signatures
   * skilled negatives: forgeries of that signer
   * random negatives:  genuine signatures of other signers
@@ -47,7 +46,6 @@ from scoring.fusion import (
 )
 from scoring.handcrafted_features import describe_records
 from scoring.metrics import eer_threshold, rates_at_threshold, threshold_at_far
-from scoring.reference_selection import MODES
 from training.stage3_metric_learning import (
     SiameseSignatureModel,
     dataset_labels,
@@ -63,10 +61,6 @@ def _evaluate_split(
     references: int,
     scorer: FusionScorer | None,
     max_random_queries: int | None,
-    *,
-    reference_selection: str = "first",
-    already_preprocessed: bool = True,
-    ink: str = "auto",
     datasets: Sequence[str] | None = None,
     hand_normalizer: HandNormalizer | None = None,
     dataset_of: Mapping[str, str] | None = None,
@@ -77,10 +71,6 @@ def _evaluate_split(
         references,
         max_random_queries=max_random_queries,
         dataset_of=dataset_of,
-        reference_selection=reference_selection,
-        embeddings=embeddings,
-        already_preprocessed=already_preprocessed,
-        ink=ink,
     )
     return score_queries(
         embeddings,
@@ -120,12 +110,6 @@ def main() -> None:
     parser.add_argument("--image-root", type=Path)
     parser.add_argument("--already-preprocessed", action="store_true")
     parser.add_argument("--references", type=int, default=5)
-    parser.add_argument(
-        "--reference-selection",
-        choices=MODES,
-        default="medoid",
-        help="How genuine references are chosen (default: medoid).",
-    )
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--workers", type=int, default=0)
@@ -237,13 +221,6 @@ def main() -> None:
                 f"but evaluation uses --references {args.references}; the stored threshold is "
                 "calibrated for the fitted protocol and will not transfer"
             )
-        fitted_selection = config.metadata.get("reference_selection")
-        if fitted_selection is not None and fitted_selection != args.reference_selection:
-            print(
-                f"warning: the fusion config was fitted with --reference-selection "
-                f"{fitted_selection} but evaluation uses {args.reference_selection}; the "
-                "stored threshold is calibrated for the fitted protocol and will not transfer"
-            )
 
     # A fusion config fitted with --normalize-hand dataset carries the per-dataset
     # standardisation statistics. Rebuilding the normalizer from the config guarantees the
@@ -300,8 +277,6 @@ def main() -> None:
             args.references,
             scorer,
             args.max_random_queries,
-            reference_selection=args.reference_selection,
-            already_preprocessed=args.already_preprocessed,
             datasets=datasets,
             hand_normalizer=hand_normalizer,
             dataset_of=dataset_of,

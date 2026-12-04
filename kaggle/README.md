@@ -205,7 +205,7 @@ use `evaluate_fusion.ipynb` when the checkpoint already exists and you only want
 | Cell | What it does |
 | --- | --- |
 | 1-2 | clone the repo, install `timm opencv-python scikit-learn matplotlib`, check the GPU |
-| 3 | configure: `PROCESSED`, `CHECKPOINT_IN`, `REFERENCES`, `REFERENCE_SELECTION`, `TARGET_FAR`, training + fusion knobs |
+| 3 | configure: `PROCESSED`, `CHECKPOINT_IN`, `REFERENCES`, `TARGET_FAR`, training + fusion knobs |
 | 4 | verify the dataset, resolve the Stage 2.2 canvas from the checkpoint/data, export `SIGNATURE_TARGET_SIZE` |
 | 5 | optional: build the preprocessed dataset from a raw manifest |
 | 6 | **train** (`training.train_siamese`), every epoch tee'd to `run/train.log` |
@@ -220,8 +220,7 @@ use `evaluate_fusion.ipynb` when the checkpoint already exists and you only want
 | 17 | summary JSON, tarball, and re-run the repo tests |
 
 Set `CHECKPOINT_IN` to an attached `best_model.pt` to skip Cell 6 entirely (Cell 7 then prints
-"no training log" and skips the curve). `REFERENCE_SELECTION = "first"` reproduces the historical
-first-N enrolment for an ablation; the default is `medoid`, matching the CLIs.
+"no training log" and skips the curve).
 
 **Attach one Kaggle dataset** - the same preprocessed one described in section 2.
 

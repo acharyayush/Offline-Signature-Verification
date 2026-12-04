@@ -50,7 +50,6 @@ from scoring.fusion import (
 )
 from scoring.handcrafted_features import FEATURE_NAMES, describe_records
 from scoring.metrics import eer_threshold, threshold_at_far
-from scoring.reference_selection import MODES
 from training.stage3_metric_learning import (
     SiameseSignatureModel,
     dataset_labels,
@@ -184,12 +183,6 @@ def main() -> None:
     parser.add_argument("--image-root", type=Path)
     parser.add_argument("--already-preprocessed", action="store_true")
     parser.add_argument("--references", type=int, default=5)
-    parser.add_argument(
-        "--reference-selection",
-        choices=MODES,
-        default="medoid",
-        help="How genuine references are chosen (default: medoid).",
-    )
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--workers", type=int, default=0)
@@ -279,9 +272,6 @@ def main() -> None:
         records,
         args.references,
         max_random_queries=args.max_random_queries,
-        reference_selection=args.reference_selection,
-        embeddings=embeddings,
-        already_preprocessed=args.already_preprocessed,
     )
     print(f"Built {len(enrollment.queries)} queries")
 
@@ -384,7 +374,6 @@ def main() -> None:
         **config.metadata,
         "already_preprocessed": bool(args.already_preprocessed),
         "references": args.references,
-        "reference_selection": args.reference_selection,
         "fusion_type": best_type,
         "cv_folds": args.cv_folds,
         "fit_unit": args.fit_unit,

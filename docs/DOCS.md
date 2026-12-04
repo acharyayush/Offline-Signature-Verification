@@ -333,13 +333,9 @@ unchanged (descriptors are not even computed).
 
 ### 6.5 Evaluation protocol and metrics (`training/evaluate.py`)
 
-The evaluator mimics deployment: for each test signer it enrolls `N` genuine signatures as
-references (`--references`). Which ones are chosen is set by `--reference-selection`
-(default `medoid`; also `first` and `quality`): `medoid` enrolls the most representative
-genuine image and then greedily adds the images that best cover the rest of the signer's
-genuine distribution, while `first` takes the leading manifest rows. It then scores every
-held-out query against them and aggregates. Queries are drawn from three categories,
-**reported separately**:
+The evaluator mimics deployment: for each test signer it enrolls the first `N` genuine
+signatures as references (`--references`), then scores every held-out query against them and
+aggregates. Queries are drawn from three categories, **reported separately**:
 
 | Category | Expected | Meaning |
 | --- | --- | --- |
@@ -357,10 +353,7 @@ skew guard).
 
 `training/evaluate_per_dataset.py` gives the same breakdown **per dataset** (`--group-depth`
 names a dataset as the leading N path components under `--image-root`; use `1`), so a regression
-in one script cannot hide behind the pooled number. It honours `--reference-selection` too
-(default `medoid`), so every slice is enrolled with the identical protocol as the pooled report,
-and it prints the same train/serve-skew warning when the fusion config's recorded
-`reference_selection` disagrees with the flag.
+in one script cannot hide behind the pooled number.
 
 ---
 
@@ -373,7 +366,7 @@ in-sample one, and the **test split is never touched**. `--fusion-type weighted|
 selects the rule(s); `all` fits all three and keeps the best out-of-fold rule.
 `--target-far` calibrates the stored threshold to a FAR budget (default operating point is the
 EER). The saved config records its full provenance in `metadata` (`already_preprocessed`,
-`references`, `reference_selection`, `fusion_type`, `cv_folds`, `out_of_fold_eer`, signer/pair counts, checkpoint and
+`references`, `fusion_type`, `cv_folds`, `out_of_fold_eer`, signer/pair counts, checkpoint and
 manifest paths), which the evaluator uses to detect train/serve skew.
 
 The config is serialized as **plain JSON** (no pickled estimator), so it is portable and

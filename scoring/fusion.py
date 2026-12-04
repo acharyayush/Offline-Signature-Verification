@@ -46,7 +46,6 @@ from scoring.handcrafted_features import (
     pair_features,
 )
 from scoring.metrics import eer_threshold
-from scoring.reference_selection import select_reference_indices
 
 CONFIG_VERSION = 1
 QueryKind = Literal["genuine", "skilled", "random"]
@@ -657,28 +656,15 @@ def enroll_and_build_queries(
     max_random_queries: int | None = None,
     seed: int = 0,
     dataset_of: Mapping[str, str] | None = None,
-    reference_selection: str = "first",
-    embeddings: np.ndarray | None = None,
-    already_preprocessed: bool = True,
-    ink: str = "auto",
 ) -> Enrollment:
-    """Enrol ``references`` genuine images per signer and list the queries.
+    """Enrol the first ``references`` genuine images per signer and list the queries.
 
     The protocol matches ``training.evaluate`` exactly:
 
-    * genuine queries: the signer's genuine images that were not enrolled;
+    * genuine queries: the signer's genuine images after the first ``references``;
     * skilled queries: every forgery of that signer;
     * random queries: genuine queries of every *other* signer, scored against this
       signer's references.
-
-    ``reference_selection`` chooses which genuine images are enrolled (see
-    :mod:`scoring.reference_selection`):
-
-    * ``"first"`` (the previous behaviour): the first ``references`` genuine images;
-    * ``"medoid"``: the most representative genuine image, then greedy coverage of the
-      rest -- needs ``embeddings``;
-    * ``"quality"``: the highest-scoring images by a composite ink/contrast/sharpness
-      score (uses ``already_preprocessed`` and ``ink``).
 
     ``max_random_queries`` optionally caps the random query list with a deterministic
     subsample. Random negatives outnumber genuine queries by orders of magnitude on real
@@ -697,32 +683,17 @@ def enroll_and_build_queries(
         by_signer[signer_id]["forg" if is_forgery else "gen"].append(index)
 
     enrollments: dict[str, list[int]] = {}
-    reference_sets: dict[str, set[int]] = {}
+    queries: list[Query] = []
     for signer_id, groups in by_signer.items():
         genuine = groups["gen"]
         if len(genuine) <= references:
             raise ValueError(
                 f"{signer_id} has too few genuine signatures for {references} references"
             )
-        selected = select_reference_indices(
-            records,
-            genuine,
-            references,
-            mode=reference_selection,
-            embeddings=embeddings,
-            already_preprocessed=already_preprocessed,
-            ink=ink,
-        )
-        enrollments[signer_id] = selected
-        reference_sets[signer_id] = set(selected)
-
-    queries: list[Query] = []
-    for signer_id, groups in by_signer.items():
-        selected = reference_sets[signer_id]
+        enrollments[signer_id] = list(genuine[:references])
         queries.extend(
             Query(index=index, target_signer=signer_id, kind="genuine")
-            for index in groups["gen"]
-            if index not in selected
+            for index in genuine[references:]
         )
         queries.extend(
             Query(index=index, target_signer=signer_id, kind="skilled")
@@ -735,11 +706,9 @@ def enroll_and_build_queries(
                 # A different script is an impostor too, but one that is trivially easy to
                 # reject, so mixing it in hides the within-script impostor rate.
                 continue
-            other_selected = reference_sets.get(other, set())
             queries.extend(
                 Query(index=index, target_signer=signer_id, kind="random")
-                for index in other_groups["gen"]
-                if index not in other_selected
+                for index in other_groups["gen"][references:]
             )
 
     if max_random_queries is not None:
