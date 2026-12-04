@@ -19,9 +19,6 @@ Ultimate Test Signs Binarized/
 # 512x256 variant (~450 256x512 PNGs) built from an already-preprocessed dataset:
 # `python -m scripts.build_ultimate_test_signs --from-processed data/grayscale_processed_512x256 --output "Ultimate Test Signs 512x256"`.
 Ultimate Test Signs 512x256/
-# 512x256 set built from the corrected audit dataset (data_2):
-# `python -m scripts.build_ultimate_test_signs --from-processed <data_2> --manifest-name manifest_labels_corrected_v2.csv --num-signers 45 --output "Ultimate Test Signs data2"`.
-Ultimate Test Signs data2/
 *streamlit*/
 *streamlit*
 *Streamlit*/
