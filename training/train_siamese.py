@@ -166,7 +166,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--already-preprocessed",
         action="store_true",
-        help="Input files are already Stage 2.2 output images (default 384x192)",
+        help="Input files are already Stage 2.2 output images (default 512x256)",
     )
     parser.add_argument("--no-pretrained", action="store_true")
     parser.add_argument("--phase1-epochs", type=int, default=5)

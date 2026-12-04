@@ -2,7 +2,7 @@
 
 The benchmark is built by :mod:`scripts.build_ultimate_test_signs` and described by
 ``Ultimate Test Signs/manifest_ultimate.csv``. The builder stores Stage 2.2 preprocessed
-``384 x 192`` grayscale PNGs, and evaluation reads them as they are: this script does no
+``512 x 256`` grayscale PNGs, and evaluation reads them as they are: this script does no
 preprocessing, so the images must already be preprocessed (the builder guarantees it).
 Every signer folder holds three genuine signatures, three skilled forgeries of that
 signer, and three genuine signatures of a *different* signer of the same dataset::

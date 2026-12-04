@@ -118,7 +118,7 @@ def image_metadata(
     """Return width, height, aspect ratio, ink density, and ink bbox for one image.
 
     The raw image is preferred when ``raw_root`` and ``image_root`` are given, because the
-    preprocessed image is always 384 x 192 and its ink box is the canvas box. The raw image
+    preprocessed image is always 512 x 256 and its ink box is the canvas box. The raw image
     keeps the original resolution and the original crop, which is what makes the metadata
     useful. When no raw image is found the preprocessed image is measured instead.
     """

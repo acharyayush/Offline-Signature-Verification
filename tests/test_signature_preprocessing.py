@@ -369,10 +369,10 @@ class SignatureDatasetAugmentationTests(unittest.TestCase):
 
 
 class TargetSizeOverrideTests(unittest.TestCase):
-    """The Stage 2.2 canvas can be overridden so a 512x256 dataset/checkpoint is readable.
+    """The Stage 2.2 canvas can be overridden so a 384x192 dataset/checkpoint is readable.
 
-    The shipped default stays 384x192. The ``SIGNATURE_TARGET_SIZE`` environment variable
-    opts into another canvas (the 512x256 artefacts produced by an earlier default), and the
+    The shipped default is 512x256. The ``SIGNATURE_TARGET_SIZE`` environment variable
+    opts into another canvas (for example the earlier 384x192 artefacts), and the
     loader validates against whichever canvas is active, so a genuine mismatch is still
     rejected rather than silently accepted.
     """
@@ -405,8 +405,10 @@ class TargetSizeOverrideTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {TARGET_SIZE_ENV_VAR: "512x256"}):
             with tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "sig_small.png"
+                # A canvas other than the 512x256 override (here the legacy 192x384) must
+                # be rejected, so a genuine mismatch is never silently accepted.
                 self.assertTrue(
-                    cv2.imwrite(str(path), np.full((HEIGHT, WIDTH), 255, dtype=np.uint8))
+                    cv2.imwrite(str(path), np.full((192, 384), 255, dtype=np.uint8))
                 )
                 with self.assertRaisesRegex(ValueError, "expected"):
                     load_preprocessed_image(path, already_preprocessed=True)

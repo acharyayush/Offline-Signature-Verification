@@ -25,7 +25,7 @@ notebook. The cells are:
 
 Stage 2.2 is CPU work and only needs to happen once. Do it on your machine, not on Kaggle.
 The output must use the **current** preprocessing: pure-white background, true grayscale ink
-preserved, `192 x 384` canvas.
+preserved, `512 x 256` canvas.
 
 ```bash
 # raw -> data/manifests/*.csv (per dataset) ; then merge the ones you want

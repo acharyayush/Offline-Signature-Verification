@@ -133,13 +133,14 @@ python -m training.fit_fusion \
 `--fusion-type weighted|logistic|min|all` (`all` fits all three and keeps the best out-of-fold
 rule). `--target-far` calibrates the threshold to a FAR budget instead of the EER.
 
-### Fitting and evaluating against a non-default canvas (512x256)
+### Canvas selection (512x256 default, 384x192 opt-in)
 
-The shipped Stage 2.2 canvas is 384x192. A dataset and checkpoint produced at the earlier
-512x256 canvas (for example `data/grayscale_processed_512x256/`, whose `best_model.pt` records
-`preprocessing.target_size = [512, 256]`) are read by exporting `SIGNATURE_TARGET_SIZE=512x256`
-for the command. The shared loader then expects 256x512 files and `preprocess_signature` writes
-that canvas:
+The shipped Stage 2.2 canvas is **512x256**. A dataset and checkpoint produced at that canvas
+(for example `data/grayscale_processed_512x256/`, whose `best_model.pt` records
+`preprocessing.target_size = [512, 256]`) are read with no extra flags: the shared loader expects
+256x512 files and `preprocess_signature` writes that canvas. The commands below export
+`SIGNATURE_TARGET_SIZE=512x256` explicitly for reproducibility and to keep the loader, the
+checkpoint provenance and the report in agreement:
 
 ```bash
 SIGNATURE_TARGET_SIZE=512x256 python -m training.fit_fusion \
@@ -155,8 +156,10 @@ SIGNATURE_TARGET_SIZE=512x256 python -m training.evaluate \
   --fusion-config fusion_512x256.json --fusion-report report_512x256.json
 ```
 
-Leave the variable unset to keep the 384x192 default. Its value must be `WIDTHxHEIGHT` with
-both sides a multiple of 32 (ConvNeXt's total stride); see
+`SIGNATURE_TARGET_SIZE` is read by every CLI (train, fit, evaluate, the export scripts). At the
+default canvas it is optional; to read the earlier **384x192** artefacts instead, export
+`SIGNATURE_TARGET_SIZE=384x192`. Its value must be `WIDTHxHEIGHT` with both sides a multiple of
+32 (ConvNeXt's total stride); see
 `preprocessing.signature_preprocessing.resolved_target_size`.
 
 ## 7. Evaluate

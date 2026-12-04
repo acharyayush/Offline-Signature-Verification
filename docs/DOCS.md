@@ -40,7 +40,7 @@ Key facts a first-time reader must know:
 | --- | --- | --- |
 | 1. Signature extraction | Detect and crop the signature from the cheque (e.g. YOLO). | Upstream, outside this repo |
 | 2.1 Artifact cleaning | Remove stamps, printed lines and noise from the crop. | Upstream, outside this repo |
-| 2.2 Image preprocessing | Grayscale normalization, background whitening, tight ink crop, aspect-aware resize to `384 × 192`. | [`preprocessing/`](../preprocessing) |
+| 2.2 Image preprocessing | Grayscale normalization, background whitening, tight ink crop, aspect-aware resize to `512 × 256`. | [`preprocessing/`](../preprocessing) |
 | 3. Deep metric learning | Train a ConvNeXt-Tiny Siamese encoder that outputs L2-normalized 512-D embeddings. | [`training/`](../training) |
 | 4. Scoring & verification | Cosine similarity; optional handcrafted-feature fusion; FAR / FRR / EER. | [`training/evaluate.py`](../training/evaluate.py), [`scoring/`](../scoring) |
 
@@ -61,7 +61,7 @@ Signature-Verification/
 │   ├── signature_preprocessing.py  Grayscale normalize + background whiten + crop + resize
 │   ├── augmentation.py            Training-only augmentation (four transforms)
 │   ├── build_manifests.py         Per-dataset signer-disjoint manifests + merge
-│   ├── preprocess_dataset.py      Raw dataset -> 192x384 PNGs + processed manifest
+│   ├── preprocess_dataset.py      Raw dataset -> 256x512 PNGs + processed manifest
 │   ├── demo_outputs.py            Demo: preprocess the sample JPEGs
 │   └── demo_augmentations.py      Demo: per-transform augmentation contact sheet
 ├── training/                 Stage 3 + 4 (see §4, §6)
@@ -96,18 +96,17 @@ grayscale (`H × W`) or 3-channel BGR, any size/aspect ratio, **dark ink on a wh
 whitish background**. Empty crops (no ink) raise `ValueError` so they can be routed to human
 review instead of being scored.
 
-**Output:** a `192 × 384` (H × W) `uint8` grayscale image, dark ink on pure white, ready for
-Stage 3 — plus `to_model_input`, which turns it into the `3 × 192 × 384` ImageNet-normalized
+**Output:** a `256 × 512` (H × W) `uint8` grayscale image, dark ink on pure white, ready for
+Stage 3 — plus `to_model_input`, which turns it into the `3 × 256 × 512` ImageNet-normalized
 tensor the model consumes.
 
 Signatures are wide, so a square canvas wastes most of the input area and forces heavy
-downscaling of thin strokes. The agreed input is a **wide-aspect 2:1 canvas of `384 × 192`**
-(73,728 px, divisible by 32 = the ConvNeXt total stride, so the fully-convolutional backbone
-needs no change). A larger `512 × 256` canvas was tried (it avoids downscaling — a 3.5 px
-stroke stays ~2.1 px there) at ~1.8× the compute, but `384 × 192` is the default. A dataset and
-checkpoint produced at that earlier `512 × 256` canvas are still usable by exporting
-`SIGNATURE_TARGET_SIZE=512x256` (`resolved_target_size` in
-`preprocessing/signature_preprocessing.py`), which makes the shared loader expect `256 × 512`
+downscaling of thin strokes. The agreed input is a **wide-aspect 2:1 canvas of `512 × 256`**
+(131,072 px, divisible by 32 = the ConvNeXt total stride, so the fully-convolutional backbone
+needs no change). It avoids downscaling the thin strokes typical of these crops (a 3.5 px stroke
+stays ~3.5 px, versus ~2.1 px at the smaller `384 × 192` canvas). The earlier `384 × 192`
+canvas is still reachable by exporting `SIGNATURE_TARGET_SIZE=384x192` (`resolved_target_size`
+in `preprocessing/signature_preprocessing.py`), which makes the shared loader expect `192 × 384`
 files; see [`SETUP.md` §6](./SETUP.md).
 
 `preprocess_signature` runs four steps:
@@ -128,7 +127,7 @@ files; see [`SETUP.md` §6](./SETUP.md).
    Tight cropping recovers ~5× more ink pixels on the same canvas.
 3. **Aspect-aware resize** (`aspect_aware_resize`): uniform scale
    `min(W_target / w, H_target / h)` (no stretching), `INTER_AREA` when shrinking and
-   `INTER_CUBIC` when enlarging, centered on a `384 × 192` white canvas. The canvas is whitened
+   `INTER_CUBIC` when enlarging, centered on a `512 × 256` white canvas. The canvas is whitened
    once more after resizing to remove the anti-aliasing halo resampling leaves around strokes.
 4. **Model tensor** (`to_model_input`): replicate the single channel to 3 and normalize with
    ImageNet mean/std, so pretrained weights are used unchanged.
@@ -232,7 +231,7 @@ training or validation; the loader checks them for signer overlap.
   `--grayscale` to keep grayscale strokes so pen pressure is preserved. **Training and
   inference must use matching preprocessing.**
 
-For already-preprocessed `192 × 384` grayscale files, pass `--already-preprocessed` so the
+For already-preprocessed `256 × 512` grayscale files, pass `--already-preprocessed` so the
 downstream code does not re-run Stage 2.2 (re-preprocessing doubles the work and skews the
 distribution).
 
@@ -383,7 +382,7 @@ auditable.
 | `analyze_random_false_accepts.py` | Replays the enrollment protocol on the test split; logs random false accepts, classifies them (`single_reference` / `all_refs_similar` / `mixed`) and reports hub signers. |
 | `export_ultimate_pairs.py` | Runs the Ultimate Test Signs benchmark and writes a per-pair CSV (deep + optional fused columns). |
 | `build_report_site.py` | Builds the offline HTML report site (images + `data.js`) from that CSV. |
-| `build_ultimate_test_signs.py` | Builds the 450-pair Ultimate Test Signs image set (~450 `384 × 192` PNGs); `--from-processed ROOT` builds the same set at the dataset's canvas (e.g. 512 × 256) from an already-preprocessed dataset. |
+| `build_ultimate_test_signs.py` | Builds the 450-pair Ultimate Test Signs image set (~450 `512 × 256` PNGs); `--from-processed ROOT` builds the same set at the dataset's canvas from an already-preprocessed dataset. |
 
 `compare_sign.py` (repo root) is a single-pair CLI: it prints `S_deep`, the eight handcrafted
 features and, with `--fusion-config fusion.json`, the fused score — useful as a one-pair sanity

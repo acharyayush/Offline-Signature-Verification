@@ -2,7 +2,7 @@
 
 For a fixed number of *test-split* signers (from the per-dataset manifests in
 ``data/manifests/``) this script applies the Stage 2.2 preprocessing to the raw
-signature images and writes the resulting ``384 x 192`` PNGs into a self-contained
+signature images and writes the resulting ``512 x 256`` PNGs into a self-contained
 folder tree. Strokes are grayscale by default; pass ``--binarize`` for pure black on
 white (``0``/``255``).
 
@@ -167,7 +167,7 @@ def preprocess_files(
 
     Every chosen file is read as a color image, passed through
     :func:`preprocessing.signature_preprocessing.preprocess_signature` (the same step
-    training and inference use), and written as a ``384 x 192`` PNG. With ``binarize`` the
+    training and inference use), and written as a ``512 x 256`` PNG. With ``binarize`` the
     strokes are pure black on white (``0``/``255``); otherwise the grayscale strokes are
     kept. The returned paths are the files that were written.
 
